@@ -1,0 +1,80 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Virtual environments and local environment variables
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+
+# Packaging and build output
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# IDE and OS metadata
+.idea/
+.vscode/
+*.code-workspace
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Training logs and experiment trackers
+.comet-cache/
+.comet-offline/
+wandb/
+runs/
+lightning_logs/
+*.log
+
+# Temporary files
+temp/
+tmp/
+*.tmp
+*.temp
+
+# Local datasets
+data/
+datasets/
+
+# Model checkpoints and serialized training state
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Main training and evaluation outputs
+outputs/
+sample_outputs/
+conditioned_outputs/
+inpaint_out/
+reflow_buffer/
+
+# Generated conditioning fields
+c_fields/
+
+# Generated scientific/visualization exports
+*.vtk
+*.vti
+*.nii
+*.nii.gz
+
+# Slurm and cluster job output
+slurm-*.out
+*.joblib
+

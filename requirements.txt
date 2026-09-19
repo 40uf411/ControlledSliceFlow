@@ -1,0 +1,28 @@
+# Install the appropriate CUDA build of PyTorch first when GPU support is
+# required: https://pytorch.org/get-started/locally/
+
+# Core numerical and deep-learning stack
+torch>=2.4
+torchvision>=0.19
+numpy>=1.24,<2.0
+scipy>=1.10,<2.0
+
+# Training, ODE integration, and experiment tracking
+torchdiffeq>=0.2.3
+transformers>=4.35,<5.0
+comet-ml>=3.35
+tqdm>=4.65
+
+# Data loading, plotting, and evaluation
+Pillow>=9.5
+matplotlib>=3.7,<4.0
+scikit-learn>=1.3
+porespy>=2.3
+
+# Archived 3D rendering and animation utilities
+pyvista>=0.43
+imageio>=2.31
+imageio-ffmpeg>=0.4
+
+# TensorFlow is intentionally omitted. It is only imported lazily by the
+# unused legacy TensorBoardOutputFormat in flow_matching/models/logger.py.
