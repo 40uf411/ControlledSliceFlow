@@ -2,6 +2,30 @@
 
 ConditionalSliceFlow reconstructs three-dimensional microstructure volumes from sets of two-dimensional training images. A time-conditioned 3D U-Net learns a velocity field that transports a Gaussian volume into a material volume. Because paired 3D ground truth is not required, generated volumes are supervised through a plane- and time-conditioned 2D discriminator applied to slices in the `xy`, `xz`, and `yz` directions.
 
+## Citation
+
+If you use this work, please cite:
+
+> Ali Aouf, Eric Laloy, and Christophe De Vleeschouwer. *ControlledSliceFlow: Controllable Three-Dimensional Microstructures from Two-Dimensional Images*. 2026.
+
+LaTeX:
+
+```latex
+\cite{aouf2026controlledsliceflow}
+```
+
+BibTeX:
+
+```bibtex
+@misc{aouf2026controlledsliceflow,
+  author = {Aouf, Ali and Laloy, Eric and De Vleeschouwer, Christophe},
+  title  = {{ControlledSliceFlow}: Controllable Three-Dimensional
+            Microstructures from Two-Dimensional Images},
+  year   = {2026},
+  note   = {Manuscript}
+}
+```
+
 The project also adds a low-frequency **DC latent** to the noise. A scalar DC value controls global mean intensity/porosity, while a smooth spatial DC field provides local porosity control:
 
 \[
