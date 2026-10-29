@@ -34,6 +34,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from flow_matching.models.backbones import build_flow_from_args
 
 try:
     import matplotlib; matplotlib.use("Agg")
@@ -100,9 +101,8 @@ def build_model():
             method = sa.get("sampler_ode_method", method); steps = int(sa.get("sampler_ode_steps", steps))
         nch = int(sa.get("unet_num_channels", nch)); nrb = int(sa.get("unet_num_res_blocks", nrb))
     sargs = SimpleNamespace(sampler_ode_method=method, sampler_ode_steps=steps)
-    flow = UNetModel(input_shape, num_channels=nch, num_res_blocks=nrb, num_classes=1,
-                     class_cond=False, dims=3, attention_resolutions="999999",
-                     use_checkpoint=False, use_fp16=False, dropout=0.0).to(device)
+    flow = build_flow_from_args({**(sa or {}), "unet_num_channels": nch, "unet_num_res_blocks": nrb},
+                                input_shape, use_checkpoint=False).to(device)
     flow.load_state_dict(sd, strict=True); flow.eval()
     print(f"Model: ch={nch}, res_blocks={nrb}, shape={input_shape}, sampler={method}-{steps}")
     return flow, sargs, input_shape, device

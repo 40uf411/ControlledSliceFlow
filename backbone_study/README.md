@@ -1,0 +1,164 @@
+# Backbone study: runbook
+
+Three generator backbones trained and sampled under one protocol. Only the
+backbone changes. The prior, the critic, the losses, the Euler-8 unroll, the
+epochs, the reflow schedule and the midpoint-4 sampler stay the same. DiT is
+added later if time allows.
+
+| Arm | `--backbone` | Whole-volume operations | Training |
+|---|---|---|---|
+| A base U-Net | `unet_base` | GroupNorm(48), global attention in the middle block | none: the existing checkpoint (E100) |
+| B modified base | `unet_local` | none | new run |
+| B + padding (optional) | `unet_local --bb_padding_mode replicate` | none | new run, isolates the effect of padding on the faces |
+| C ConvNeXt V2 U-Net | `convnext_v2` | GRN | new run |
+
+The arms are defined once, in `arms.py`. Run `python backbone_study/arms.py` to print
+the parameter counts and the `train.py` flags. Parameter counts:
+
+| Arm | Parameters | / A | GroupNorm / attention / GRN layers | zero-padded convs |
+|---|---|---|---|---|
+| A_unet_base | 26.38 M | 1.000 | 46 / 1 / 0 | 52 |
+| B_unet_local | 26.24 M | 0.994 | 0 / 0 / 0 | 52 |
+| B_unet_local_pad | 26.24 M | 0.994 | 0 / 0 / 0 | 0 |
+| C_convnext_v2 | 24.62 M | 0.933 | 0 / 0 / 38 | 43 |
+
+C: width 48 at full resolution (as A), widths doubling per level (48, 96, 192, 384),
+ConvNeXt-T depths (3, 3, 9, 3) in the encoder, mirrored in the decoder, plus 2 bottleneck
+blocks.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `flow_matching/models/backbones.py` | The three backbones, `build_flow`, and `load_flow_from_checkpoint`, which reads the backbone from any checkpoint. A old checkpoint without a backbone field loads as A. |
+| `train.py` | Takes `--backbone` and the `bb_*` / `cnx_*` fields. Writes `backbone.json` next to the bare `ckpt*.pth`, and `train_cost.jsonl`: wall time and peak GPU memory per epoch and phase. |
+| `reflow.py`, `sample_3d.py`, `sample_conditioned.py`, `inpaint_guidance.py` | Build the model from the checkpoint's backbone. |
+| `backbone_study/train_command.py` | Prints the `train.py` command for an arm with the base run's saved settings. |
+| `backbone_study/gx_load_model.py` | Drop-in `load_model` for `generate_experiments.py`, so that `generate_baseline.py` samples any arm. |
+| `backbone_study/forward.py` | `--forward` adapter and factories for the toolkit's `cost_benchmark.py`. |
+| `backbone_study/erf.py` | Effective receptive field per network call, plus the noise-swap reach of the full sampler. |
+| `backbone_study/compare.py` | Side-by-side table and figures: cost, training cost, receptive field, quality. |
+| `backbone_study/test_backbones.py` | CPU checks: A's keys match E100, every arm runs forward and backward at several sizes, checkpoints round-trip, parameter budget is within ±10%. |
+
+## 0. Once per machine
+
+```bash
+python -m pytest backbone_study/test_backbones.py -q      # or: python backbone_study/test_backbones.py
+```
+
+In `generate_experiments.py`, or your `generate_experiments_base.py`, replace the whole
+`def load_model(T, ckpt, device): ...` with:
+
+```python
+from backbone_study.gx_load_model import load_model
+```
+
+## 1. Train B and C, one material at a time
+
+```bash
+python backbone_study/train_command.py --base-ckpt <base run>/ckpt_epoch_0090.pth \
+    --arm B_unet_local --output-dir outputs_bb/unet_local --exp carbonate_unet_local
+python backbone_study/train_command.py --base-ckpt <base run>/ckpt_epoch_0090.pth \
+    --arm C_convnext_v2 --output-dir outputs_bb/convnext_v2 --exp carbonate_convnext_v2
+```
+
+Each command prints a `train.py` command; check it against the base run's log, then run
+it. Use `--shell powershell` on Windows. Point `--base-ckpt` at the base model's
+adversarial checkpoint for *that* material, so the epochs, cycles, `sigma_dc` and data
+root are the ones that material was trained with.
+
+- The 64³ batch size is the base run's. If C does not fit in 40 GB at that batch, keep
+  the batch and leave gradient checkpointing on (`unet_use_checkpoint True`, the
+  default; it also covers the ConvNeXt blocks). Changing the batch changes the protocol.
+- `train_cost.jsonl` in the output folder is the training-cost record. A was trained
+  before this logging existed. Its training cost comes from a short timing run: the same
+  command with `--backbone unet_base`, a new output dir, and `--n_epochs 2` (or one
+  adversarial and one reflow epoch if you run the cycle).
+
+## 2. Sample and evaluate, as for the base model
+
+The baseline runbook (`generation/RUNBOOK_baseline.md`) applies unchanged. Only the
+checkpoint and the tag change:
+
+```bash
+python generate_baseline.py --ckpt outputs_bb/convnext_v2/cfm/p3D/ckpt_epoch_0100.pth \
+    --model-tag convnext_v2_e100 --gt64 $CSF_GT64 --gt128 $CSF_GT128 --out-root $CSF_OUT
+.\configs\framework\run_pipelines.ps1 -Model convnext_v2_e100 -Only BL
+python scripts/baseline_card.py --reports $CSF_OUT/reports/convnext_v2_e100/baseline \
+    --sets $CSF_OUT/carbonate/convnext_v2_e100/baseline --label convnext_v2_e100 \
+    --out $CSF_OUT/reports/convnext_v2_e100/baseline/card \
+    --compare $CSF_OUT/reports/unet_base_e100/baseline/card/card.json
+```
+
+This gives every arm the same model card, inpainting, tiling, large-volume and C(r) sets.
+
+## 3. Cost (no training needed)
+
+Run from the repo root, with the toolkit path set:
+
+```bash
+for arm in unet_base unet_local convnext_v2; do
+  python $TOOLKIT/scripts/cost_benchmark.py \
+    --factory backbone_study.forward:make_model \
+    --kwargs "{\"backbone\": \"$arm\", \"input_shape\": [1, 64, 64, 64]}" \
+    --forward backbone_study.forward:forward_tx \
+    --sizes 64 128 256 --dtype bfloat16 --label $arm --out runs/cost_$arm.json
+done
+```
+
+These are the builder defaults. If `arms.py` changes C's width or depths, pass the same
+kwargs here. A 256³ OOM is recorded and the sweep carries on.
+
+## 4. Receptive field (trained checkpoints)
+
+```bash
+python backbone_study/erf.py --ckpt <ckpt> --label <arm> --out runs/erf_<arm>_<material>.json
+```
+
+Defaults: 64³ and 128³, centre and face voxel, 8 samples for the gradient, 32 pairs for
+the swap test. The script reads `sigma_dc` from the checkpoint. The gradient pass runs in
+float32. Add `--grad-checkpoint` if 128³ does not fit.
+
+## 5. Compare
+
+A study file per material (relative paths resolve from the file's folder):
+
+```json
+{"material": "carbonate",
+ "arms": [
+  {"label": "A base U-Net", "cost": "runs/cost_unet_base.json", "erf": "runs/erf_unet_base_carbonate.json",
+   "train_cost": "runs/train_cost_unet_base_timing.jsonl", "card": "reports/unet_base_e100/baseline/card/card.json"},
+  {"label": "B modified base", "cost": "runs/cost_unet_local.json", "erf": "runs/erf_unet_local_carbonate.json",
+   "train_cost": "outputs_bb/unet_local/cfm/p3D/train_cost.jsonl", "card": "reports/unet_local_e100/baseline/card/card.json"},
+  {"label": "C ConvNeXt V2", "cost": "runs/cost_convnext_v2.json", "erf": "runs/erf_convnext_v2_carbonate.json",
+   "train_cost": "outputs_bb/convnext_v2/cfm/p3D/train_cost.jsonl", "card": "reports/convnext_v2_e100/baseline/card/card.json"}]}
+```
+
+```bash
+python backbone_study/compare.py study_carbonate.json --out reports/backbones/carbonate
+```
+
+Output: `summary.md` (one table per aspect: inference cost, training cost, receptive
+field, model-card quality next to the real reference) and figures:
+- `fig_cost.png`: ms per call and memory vs cube side;
+- `fig_train_cost.png`: training time and memory per epoch, by phase;
+- `fig_erf_radius.png`: ERF radius per network call;
+- `fig_erf_profile.png`: gradient against distance; a whole-volume layer shows as a floor;
+- `fig_swap.png`: how far a noise change travels;
+- `fig_erf_maps.png`: the gradient maps.
+
+## What each measure means
+
+- **ERF r90**: the radius that holds 90% of |∂v/∂x| for one output voxel, at the
+  sampler's network calls. The theoretical receptive field exceeds the volume for every
+  arm (about 400 voxels for the base U-Net's conv path alone), so only this effective
+  measure separates the arms.
+- **ERF far floor**: the median |∂v/∂x| beyond 0.4 × the side, over its maximum. GroupNorm, global attention and GRN couple every voxel to the whole volume and
+  leave a floor; B should decay instead. This floor is the network-level form of the
+  negative porosity coupling seen in inpainting.
+- **Swap reach**: the distance at which changing the noise in one half stops changing
+  the other half (below 10% or 5% of the change inside the swapped half), through the
+  full 8-call sampler. A short reach with a large ERF means the sample is decided early;
+  a reach that matches the ERF means the network's view is the limit.
+- **Face voxel**: the same ERF at a voxel one slice from a face. With zero padding, the
+  gradient mass bunches against the face. Compare B with B + padding.

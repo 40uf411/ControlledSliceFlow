@@ -30,6 +30,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from flow_matching.models.backbones import build_flow_from_args
 from torchvision.utils import save_image
 
 # =====================================================================
@@ -155,10 +156,9 @@ def main():
         num_channels = int(saved_args.get("unet_num_channels", num_channels))
         num_res_blocks = int(saved_args.get("unet_num_res_blocks", num_res_blocks))
 
-    flow = UNetModel(
-        input_shape, num_channels=num_channels, num_res_blocks=num_res_blocks,
-        num_classes=1, class_cond=False, dims=3, attention_resolutions="999999",
-        use_checkpoint=False, use_fp16=False, dropout=0.0,
+    flow = build_flow_from_args(
+        {**(saved_args or {}), "unet_num_channels": num_channels, "unet_num_res_blocks": num_res_blocks},
+        input_shape, use_checkpoint=False,
     ).to(device)
     flow.load_state_dict(state_dict, strict=True)
     flow.eval()

@@ -49,8 +49,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import os
+import time
 import tempfile
 from dataclasses import dataclass
 from functools import partial
@@ -76,6 +78,9 @@ from flow_matching.datasets.image_datasets_p3D_ad import (
     get_train_transform,
 )
 from flow_matching.models import UNetModel
+from flow_matching.models.backbones import (
+    BACKBONES, build_flow_from_args, describe_global_ops, write_backbone_json,
+)
 from flow_matching.solver import ModelWrapper, ODESolver
 from flow_matching.utils import model_size_summary, set_seed
 from flow_matching.discriminator import (
@@ -199,6 +204,25 @@ class ScriptArguments:
     unet_num_channels: int = 48      # (was 32)
     unet_num_res_blocks: int = 2     # (was 1)
     unet_use_checkpoint: bool = True # gradient checkpointing to fit memory
+
+    # ---- Backbone study (flow_matching/models/backbones.py) ----
+    # unet_base: the U-Net above, unchanged (arm A). unet_local: A with per-voxel
+    # channel norm, no bottleneck attention, padding mode below (arm B).
+    # convnext_v2: ConvNeXt V2 U-Net (arm C). Discriminator, losses, unroll,
+    # reflow and sampler are identical for every backbone.
+    backbone: str = "unet_base"
+    bb_norm: str = "layer"             # unet_local: layer | rms | group
+    bb_bottleneck_attn: bool = False   # unet_local: keep the global middle-block attention
+    bb_padding_mode: str = "zeros"     # unet_local, convnext_v2: zeros | replicate | reflect | circular
+    cnx_width: int = 48
+    cnx_channel_mult: str = "1,2,4,8"  # comma-separated (strings parse the same in every HfArgumentParser version)
+    cnx_depths: str = "3,3,9,3"        # ConvNeXt blocks per encoder level (ConvNeXt-T ratio)
+    cnx_dec_depths: str = ""           # per decoder level; "" = same as cnx_depths
+    cnx_mid_depth: int = 2
+    cnx_kernel_size: int = 7
+    cnx_mlp_ratio: int = 4
+    cnx_grn: bool = True               # False = ConvNeXt V1-style block
+    log_train_cost: bool = True        # per-epoch seconds and peak GPU memory -> train_cost.jsonl
 
     # AMP
     use_amp: bool = True
@@ -2179,13 +2203,18 @@ def train(args: ScriptArguments):
             pass
 
     # ---- Models ----
-    flow = UNetModel(
-        input_shape, num_channels=args.unet_num_channels,
-        num_res_blocks=args.unet_num_res_blocks, num_classes=1,
-        class_cond=False, dims=3, attention_resolutions="999999",  # bottleneck attn is unconditional
-        use_checkpoint=args.unet_use_checkpoint, use_fp16=False, dropout=0.0,
-        resblock_updown=False, use_scale_shift_norm=False,
-    ).to(device)
+    if args.backbone not in BACKBONES:
+        raise ValueError(f"backbone={args.backbone!r}; choose from {BACKBONES}")
+    flow = build_flow_from_args(args, input_shape, use_checkpoint=args.unet_use_checkpoint).to(device)
+    write_backbone_json(output_dir / "backbone.json", args, input_shape)
+    n_flow_params = sum(p.numel() for p in flow.parameters())
+    print(f"Backbone: {args.backbone}  ({n_flow_params / 1e6:.2f} M params)  "
+          f"whole-volume layers: {describe_global_ops(flow)}")
+    try:
+        experiment.log_parameters({"backbone/params": n_flow_params,
+                                   **{f"backbone/global_{k}": v for k, v in describe_global_ops(flow).items()}})
+    except Exception:
+        pass
 
     flow_ema = copy.deepcopy(flow)
     flow_ema.requires_grad_(False)
@@ -2376,8 +2405,51 @@ def train(args: ScriptArguments):
     # =================================================================
     # Reusable epoch bodies (shared by plain training and the reflow cycle)
     # =================================================================
+    cost_log_path = output_dir / "train_cost.jsonl"
+    epoch_clock = {"t": time.perf_counter(), "step": 0}
+
+    def _log_epoch_cost(epoch_num: int, phase: str):
+        """Wall time and peak GPU memory of the epoch's training work.
+
+        The clock runs from the end of the previous epoch's checkpoint/eval to
+        here, so it counts the optimisation steps (and, in reflow, the buffer
+        regeneration and reassignment) but not the figures and diagnostics.
+        """
+        if not args.log_train_cost:
+            return
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        seconds = time.perf_counter() - epoch_clock["t"]
+        row = {
+            "epoch": int(epoch_num), "phase": phase, "backbone": args.backbone,
+            "parameters": int(n_flow_params), "seconds": float(seconds),
+            "steps": int(global_step - epoch_clock["step"]),
+            "batch_size": int(args.batch_size if phase == "adv" else args.reflow_batch_size),
+            "unroll_steps": int(args.unroll_steps), "use_checkpoint": bool(args.unet_use_checkpoint),
+            "peak_memory_gb": (torch.cuda.max_memory_allocated(device) / 1024 ** 3
+                               if device.type == "cuda" else None),
+            "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+        }
+        row["seconds_per_step"] = row["seconds"] / row["steps"] if row["steps"] else None
+        with open(cost_log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row) + "\n")
+        try:
+            experiment.log_metrics({f"cost/{phase}_seconds": row["seconds"],
+                                    f"cost/{phase}_seconds_per_step": row["seconds_per_step"],
+                                    f"cost/{phase}_peak_memory_gb": row["peak_memory_gb"] or 0.0}, step=global_step)
+        except Exception:
+            pass
+
+    def _reset_epoch_clock():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+        epoch_clock["t"] = time.perf_counter()
+        epoch_clock["step"] = global_step
+
     def do_epoch_end(epoch_num: int, phase: str):
         """Checkpoint + eval/figures at the end of any epoch (either phase)."""
+        _log_epoch_cost(epoch_num, phase)
         if args.save_every > 0 and (epoch_num % args.save_every == 0):
             ckpt_path = output_dir / f"ckpt_epoch_{epoch_num:04d}.pth"
             torch.save({
@@ -2400,6 +2472,7 @@ def train(args: ScriptArguments):
                 _save_epoch_diagnostics(epoch_num)
             except Exception as e:
                 print(f"diagnostics failed at epoch {epoch_num}: {e}")
+        _reset_epoch_clock()
 
     def run_adversarial_epoch(epoch_idx: int, total_label: int):
         """One adversarial epoch. Mutates flow/disc/optimizers/EMA and the
@@ -2691,6 +2764,7 @@ def train(args: ScriptArguments):
               f"local epoch {start_local}")
 
     global_epoch = completed
+    _reset_epoch_clock()
     for bi in range(start_block, len(phase_plan)):
         phase, count = phase_plan[bi]
         local0 = start_local if bi == start_block else 0
@@ -2727,12 +2801,7 @@ def generate_samples_and_save_animation(args: ScriptArguments):
     img0, _ = dataset[0]
     input_shape = (img0.size(0), args.volume_size, args.volume_size, args.volume_size)
 
-    flow = UNetModel(
-        input_shape, num_channels=args.unet_num_channels,
-        num_res_blocks=args.unet_num_res_blocks, num_classes=1, class_cond=False,
-        dims=3, attention_resolutions="999999", use_checkpoint=False,
-        use_fp16=False, dropout=0.0,
-    ).to(device)
+    flow = build_flow_from_args(args, input_shape, use_checkpoint=False).to(device)
 
     ema_path = output_dir / "ckpt_ema.pth"
     ckpt_path = ema_path if ema_path.exists() else output_dir / "ckpt.pth"
