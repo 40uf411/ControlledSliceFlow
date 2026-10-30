@@ -138,289 +138,8 @@ def _load_state_dicts(ckpt_path: Path, device: torch.device):
 # ReFlow buffer reassignment
 # =====================================================================
 
-def _extract_buffer_pair(payload: Any) -> Tuple[torch.Tensor, torch.Tensor, Any]:
-    """Extract (x0, x1) and a locator describing where x1 lives.
-
-    The trainer is expected to save ordinary tensor-pair shards. The common
-    dict spellings are supported, plus tuple/list shards for robustness.
-    The returned locator is consumed by `_replace_buffer_endpoint`.
-    """
-    if isinstance(payload, dict):
-        key_pairs = (
-            ("x0", "x1"),
-            ("source", "endpoint"),
-            ("source", "target"),
-            ("src", "dst"),
-            ("z0", "z1"),
-        )
-        for k0, k1 in key_pairs:
-            if k0 in payload and k1 in payload:
-                x0, x1 = payload[k0], payload[k1]
-                if torch.is_tensor(x0) and torch.is_tensor(x1):
-                    return x0, x1, ("dict", k1)
-
-    if isinstance(payload, (tuple, list)) and len(payload) >= 2:
-        if torch.is_tensor(payload[0]) and torch.is_tensor(payload[1]):
-            return payload[0], payload[1], ("sequence", 1, type(payload))
-
-    raise ValueError(
-        "Could not identify an (x0, x1) tensor pair in a ReFlow buffer shard. "
-        "Expected dict keys such as {'x0','x1'} or a tuple/list whose first "
-        "two entries are tensors."
-    )
-
-
-def _replace_buffer_endpoint(payload: Any, locator: Any, new_x1: torch.Tensor) -> Any:
-    """Return a copy of `payload` with its endpoint tensor replaced."""
-    if locator[0] == "dict":
-        _, k1 = locator
-        out = dict(payload)
-        out[k1] = new_x1
-        return out
-
-    if locator[0] == "sequence":
-        _, index, seq_type = locator
-        out = list(payload)
-        out[index] = new_x1
-        return tuple(out) if seq_type is tuple else out
-
-    raise RuntimeError(f"Unknown buffer locator: {locator}")
-
-
-def _discover_reflow_pair_shards(buffer_dir: Path) -> List[Tuple[Path, int]]:
-    """Find tensor-pair shards in `buffer_dir` and return (path, n_pairs)."""
-    if not buffer_dir.is_dir():
-        raise FileNotFoundError(f"ReFlow buffer directory not found: {buffer_dir}")
-
-    shards: List[Tuple[Path, int]] = []
-    for path in sorted(buffer_dir.iterdir()):
-        if not path.is_file() or path.suffix.lower() not in {".pt", ".pth"}:
-            continue
-        try:
-            payload = torch.load(path, map_location="cpu")
-            x0, x1, _ = _extract_buffer_pair(payload)
-        except Exception:
-            # Ignore checkpoint/metadata files that are not pair shards.
-            continue
-
-        if x0.ndim < 2 or x1.ndim < 2:
-            continue
-        if x0.shape[0] != x1.shape[0]:
-            raise ValueError(
-                f"Mismatched pair counts in {path}: "
-                f"x0={tuple(x0.shape)}, x1={tuple(x1.shape)}"
-            )
-        if tuple(x0.shape[1:]) != tuple(x1.shape[1:]):
-            raise ValueError(
-                f"Mismatched source/endpoint shapes in {path}: "
-                f"x0={tuple(x0.shape)}, x1={tuple(x1.shape)}"
-            )
-        shards.append((path, int(x0.shape[0])))
-        del payload, x0, x1
-
-    if not shards:
-        raise RuntimeError(
-            f"No ReFlow pair shards could be identified in {buffer_dir}. "
-            "If generate_reflow_buffer uses different filenames or keys, "
-            "extend `_discover_reflow_pair_shards` / `_extract_buffer_pair`."
-        )
-    return shards
-
-
-def _resolve_assignment_device(spec: str) -> torch.device:
-    spec = str(spec).strip().lower()
-    if spec == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dev = torch.device(spec)
-    if dev.type == "cuda" and not torch.cuda.is_available():
-        print("  reassignment: CUDA requested but unavailable; falling back to CPU")
-        return torch.device("cpu")
-    return dev
-
-
-@torch.inference_mode()
-def _pairwise_squared_euclidean(
-    x0: torch.Tensor,
-    x1: torch.Tensor,
-    device: torch.device,
-    batch: int,
-) -> torch.Tensor:
-    """Exact full-volume squared Euclidean cost between two shard tensors.
-
-    Returns a CPU float64 matrix with shape (len(x0), len(x1)). Computation is
-    blocked so that assignment memory does not scale with the full buffer size.
-    """
-    if tuple(x0.shape[1:]) != tuple(x1.shape[1:]):
-        raise ValueError(
-            f"Cannot compare source shape {tuple(x0.shape)} with endpoint "
-            f"shape {tuple(x1.shape)}"
-        )
-
-    a = x0.detach().reshape(x0.shape[0], -1)
-    b = x1.detach().reshape(x1.shape[0], -1)
-    out = torch.empty((a.shape[0], b.shape[0]), dtype=torch.float64, device="cpu")
-    batch = max(1, int(batch))
-
-    for i0 in range(0, a.shape[0], batch):
-        i1 = min(i0 + batch, a.shape[0])
-        aa = a[i0:i1].to(device=device, dtype=torch.float32, non_blocking=True)
-        aa2 = (aa * aa).sum(dim=1, keepdim=True)
-
-        for j0 in range(0, b.shape[0], batch):
-            j1 = min(j0 + batch, b.shape[0])
-            bb = b[j0:j1].to(device=device, dtype=torch.float32, non_blocking=True)
-            bb2 = (bb * bb).sum(dim=1).unsqueeze(0)
-            # ||a-b||^2 = ||a||^2 + ||b||^2 - 2 a.b
-            d2 = aa2 + bb2 - 2.0 * (aa @ bb.transpose(0, 1))
-            # Numerical round-off can produce tiny negative values.
-            d2.clamp_min_(0.0)
-            out[i0:i1, j0:j1] = d2.to(dtype=torch.float64, device="cpu")
-            del bb, bb2, d2
-
-        del aa, aa2
-
-    return out
-
-
-def reassign_reflow_buffer(
-    buffer_dir: Path,
-    assignment_device: str = "auto",
-    assignment_batch: int = 8,
-) -> dict:
-    """Apply global one-to-one source--endpoint reassignment to a buffer.
-
-    For M source samples and M generated endpoint samples, this constructs the
-    complete M x M squared-Euclidean cost matrix, solves the Hungarian linear
-    sum assignment, and rewrites the endpoint tensor in each shard so that
-    source i is paired with endpoint pi*(i). The source marginal and endpoint
-    marginal are unchanged; only their coupling is changed.
-    """
-    buffer_dir = Path(buffer_dir)
-    shards = _discover_reflow_pair_shards(buffer_dir)
-    counts = [n for _, n in shards]
-    offsets = np.cumsum([0] + counts)
-    total = int(offsets[-1])
-
-    if total < 2:
-        print("  reassignment skipped: buffer has fewer than two pairs")
-        return {
-            "n_pairs": total,
-            "original_total_cost": float("nan"),
-            "reassigned_total_cost": float("nan"),
-            "cost_ratio": float("nan"),
-        }
-
-    dev = _resolve_assignment_device(assignment_device)
-    block = max(1, int(assignment_batch))
-    print(
-        f"  reassignment: building {total}x{total} full-volume cost matrix "
-        f"on {dev} (distance block={block})"
-    )
-
-    # Cost matrix is small relative to the volumes themselves; keep it on CPU.
-    cost = np.empty((total, total), dtype=np.float64)
-
-    # Work shard-by-shard to avoid holding the complete source and endpoint
-    # populations in accelerator memory at once.
-    for si, (src_path, src_n) in enumerate(shards):
-        src_payload = torch.load(src_path, map_location="cpu")
-        src_x0, _, _ = _extract_buffer_pair(src_payload)
-        r0, r1 = int(offsets[si]), int(offsets[si + 1])
-
-        for ej, (end_path, end_n) in enumerate(shards):
-            end_payload = torch.load(end_path, map_location="cpu")
-            _, end_x1, _ = _extract_buffer_pair(end_payload)
-            c0, c1 = int(offsets[ej]), int(offsets[ej + 1])
-
-            block_cost = _pairwise_squared_euclidean(
-                src_x0, end_x1, device=dev, batch=block
-            )
-            cost[r0:r1, c0:c1] = block_cost.numpy()
-            del end_payload, end_x1, block_cost
-
-        del src_payload, src_x0
-        if dev.type == "cuda":
-            torch.cuda.empty_cache()
-
-    # Before reassignment, pair i is the endpoint originally generated from
-    # source i. The Hungarian solution changes only this coupling.
-    original_total_cost = float(np.trace(cost))
-    row_ind, col_ind = linear_sum_assignment(cost)
-    if len(row_ind) != total:
-        raise RuntimeError(
-            f"Assignment returned {len(row_ind)} rows for a {total}-pair buffer"
-        )
-
-    permutation = np.empty(total, dtype=np.int64)
-    permutation[row_ind] = col_ind
-    reassigned_total_cost = float(cost[row_ind, col_ind].sum())
-    ratio = (
-        reassigned_total_cost / original_total_cost
-        if original_total_cost > 0.0
-        else float("nan")
-    )
-
-    print(
-        "  reassignment solved: "
-        f"original total cost={original_total_cost:.6e}, "
-        f"reassigned total cost={reassigned_total_cost:.6e}, "
-        f"ratio={ratio:.6f}"
-    )
-
-    # Write to a sibling temporary directory first. This is important because
-    # an endpoint selected for a later source shard may live in a shard that
-    # would otherwise already have been overwritten.
-    tmp_dir = buffer_dir.with_name(buffer_dir.name + "_reassigned_tmp")
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    tmp_dir.mkdir(parents=True, exist_ok=False)
-
-    try:
-        for si, (src_path, src_n) in enumerate(shards):
-            src_payload = torch.load(src_path, map_location="cpu")
-            _, src_old_x1, locator = _extract_buffer_pair(src_payload)
-            new_x1 = torch.empty_like(src_old_x1)
-
-            g0, g1 = int(offsets[si]), int(offsets[si + 1])
-            assigned_global = permutation[g0:g1]
-
-            # Each selected endpoint is fetched from the ORIGINAL buffer and
-            # placed at the local source position required by the permutation.
-            for ej, (end_path, end_n) in enumerate(shards):
-                e0, e1 = int(offsets[ej]), int(offsets[ej + 1])
-                local_positions = np.nonzero(
-                    (assigned_global >= e0) & (assigned_global < e1)
-                )[0]
-                if local_positions.size == 0:
-                    continue
-
-                end_payload = torch.load(end_path, map_location="cpu")
-                _, end_x1, _ = _extract_buffer_pair(end_payload)
-                endpoint_indices = assigned_global[local_positions] - e0
-
-                # Advanced indexing is easiest/safer with torch indices.
-                dst_idx = torch.as_tensor(local_positions, dtype=torch.long)
-                src_idx = torch.as_tensor(endpoint_indices, dtype=torch.long)
-                new_x1[dst_idx] = end_x1[src_idx].to(dtype=new_x1.dtype)
-                del end_payload, end_x1, dst_idx, src_idx
-
-            new_payload = _replace_buffer_endpoint(src_payload, locator, new_x1)
-            torch.save(new_payload, tmp_dir / src_path.name)
-            del src_payload, src_old_x1, new_x1, new_payload
-
-        # Replace only the identified pair shards; unrelated files are kept.
-        for src_path, _ in shards:
-            replacement = tmp_dir / src_path.name
-            os.replace(replacement, src_path)
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    return {
-        "n_pairs": total,
-        "original_total_cost": original_total_cost,
-        "reassigned_total_cost": reassigned_total_cost,
-        "cost_ratio": ratio,
-    }
+# Reassignment lives in train.py (reassign_reflow_buffer): one implementation for
+# the cycle's reflow blocks and this standalone runner.
 
 
 def _generate_and_reassign_buffer(
@@ -437,21 +156,9 @@ def _generate_and_reassign_buffer(
     print(f"  wrote {n_shards} shards to {buffer_dir}")
 
     if args.reflow_reassign_pairs:
-        stats = reassign_reflow_buffer(
-            buffer_dir,
-            assignment_device=args.reflow_assignment_device,
-            assignment_batch=args.reflow_assignment_batch,
-        )
+        stats = T.reassign_reflow_buffer(args, buffer_dir)
         try:
-            experiment.log_metrics(
-                {
-                    "reflow_assignment_pairs": stats["n_pairs"],
-                    "reflow_assignment_original_total_cost": stats["original_total_cost"],
-                    "reflow_assignment_reassigned_total_cost": stats["reassigned_total_cost"],
-                    "reflow_assignment_cost_ratio": stats["cost_ratio"],
-                },
-                step=step,
-            )
+            experiment.log_metrics({f"reflow_assignment/{k}": v for k, v in stats.items()}, step=step)
         except Exception as e:
             print(f"  reassignment metrics not logged: {e}")
     else:
@@ -519,9 +226,14 @@ def reflow_run(args: ReflowArguments):
 
     model_size_summary(flow)
 
-    # Fresh optimizer + scaler for reflow (do NOT carry adversarial Adam state).
+    # Fresh optimizer + scaler for reflow (do NOT carry adversarial Adam state), with
+    # the same short warmup as the cycle's reflow blocks.
     optimizer_R = torch.optim.AdamW(flow.parameters(), lr=args.reflow_lr, betas=(0.9, 0.99))
     scaler_R = GradScaler("cuda", enabled=(args.use_amp and device.type == "cuda"))
+    scheduler_R = None
+    if int(getattr(args, "reflow_warmup_steps", 0)) > 0:
+        from torch.optim.lr_scheduler import LinearLR
+        scheduler_R = LinearLR(optimizer_R, start_factor=0.1, total_iters=int(args.reflow_warmup_steps))
 
     # ---- Eval helpers (mirror the trainer; EMA-based) ----
     def _sample_volume_trajectory(use_ema: bool, n: int = 1):
@@ -607,6 +319,7 @@ def reflow_run(args: ReflowArguments):
         global_step = reflow_regression_epoch(
             args, flow, flow_ema, optimizer_R, scaler_R,
             buffer_dir, device, experiment, global_step,
+            scheduler_R=scheduler_R,
         )
 
         _log_flow_diag(global_step)

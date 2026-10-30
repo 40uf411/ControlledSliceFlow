@@ -195,7 +195,8 @@ Outputs are written below `OUTPUT_DIR/cfm/DATASET/`, independently of `exp`. Ful
 | `grad_clip_G=5.0` | Maximum generator gradient norm. Lower values suppress spikes but may slow learning. |
 | `grad_clip_D=5.0` | Maximum discriminator gradient norm. |
 | `warmup_epochs=5` | Linearly warms both learning rates from 10% before the main schedule. Helps avoid unstable early updates. |
-| `lr_schedule="cosine"` | `cosine` uses warmup followed by cosine decay to `1e-6`; `none` keeps a constant LR. |
+| `lr_schedule="cosine"` | `cosine` uses warmup followed by cosine decay to `1e-6`; `none` keeps a constant LR. Both schedules step only in adversarial epochs. |
+| `lr_schedule_epochs=0` | Cosine length in adversarial epochs. `0` = every adversarial epoch of the plan (`num_cycles * adv_epochs` with the reflow cycle, else `n_epochs`). Before 30 Oct 2026 the length was `n_epochs` even with the cycle, so the LR ended near 45% of its peak. A resumed run fast-forwards the schedule by the adversarial steps already taken. |
 
 ### Training parameters: adversarial losses and slice sampling
 
@@ -203,9 +204,11 @@ The generator objective is the weighted sum of terminal/intermediate adversarial
 
 | Parameter (default) | Meaning and impact |
 |---|---|
-| `r1_gamma=5.0` | R1 penalty weight on gradients of the discriminator with respect to clean real terminal slices. More regularizes D but costs an extra backward pass. |
-| `r2_gamma=5.0` | Corresponding input-gradient penalty on generated terminal slices. |
+| `gan_loss="nonsat"` | `nonsat`: independent logistic losses for D and G (every run up to Oct 2026). `rpgan`: relativistic pairing (R3GAN), each fake slice scored against a real slice of the same plane; terminal loss only. |
+| `r1_gamma=1.25` | R1 penalty weight on gradients of the discriminator with respect to clean real terminal slices, per step. More regularizes D but costs an extra backward pass. |
+| `r2_gamma=1.25` | Corresponding input-gradient penalty on generated terminal slices. |
 | `r1_every=4` | Applies both R1 and R2 every N global steps. `0` disables both. Larger values reduce overhead. |
+| `r_lazy_scale=True` | Multiplies the lazy R1/R2 penalty by `r1_every`, so the gammas are per-step strengths. Runs before 30 Oct 2026 used gamma 5 without this scaling, an effective 1.25: the defaults keep that strength. |
 | `n_critic=1` | Discriminator updates per generator batch, reusing the same prepared real/fake slices. More can strengthen D and increase runtime. |
 | `lambda_adv_terminal=1.0` | Weight of clean `t=1` adversarial supervision for both G and D. This is the main realism objective. |
 | `lambda_adv_inter=0.0` | Weight of time-conditioned intermediate adversarial supervision. Requires `loss_frac > 0`; raising it constrains the path as well as the endpoint. |
@@ -242,7 +245,7 @@ The generator objective is the weighted sum of terminal/intermediate adversarial
 | `ema_decay=0.999` | EMA retention factor. Values nearer one are smoother but respond more slowly to recent improvements. |
 | `ema_start_step=500` | Global step after which EMA updates begin. Before this, the EMA remains the initialization copy. |
 | `resume=True` | Loads the numerically latest `ckpt_epoch_*.pth` under the output path, including optimizer/discriminator state. If none exists, training starts fresh. |
-| `eval_every=1` | Evaluation/figure cadence in epochs. `0` disables epoch evaluation. Evaluation can be expensive. |
+| `eval_every=5` | Evaluation/figure cadence in epochs (midpoint sampling and PoreSpy descriptors). `0` disables epoch evaluation. No effect on training. |
 | `save_every=5` | Full checkpoint cadence in epochs. `0` disables periodic full checkpoints, though final bare weights are still saved. |
 | `grad_log_every=0` | Logs per-loss generator gradient magnitudes every N steps. `0` disables this costly diagnostic. |
 | `flow_log_every=200` | Runs trajectory diagnostics every N steps. `0` disables them; each run requires several extra rollouts. |
@@ -262,12 +265,14 @@ The generator objective is the weighted sum of terminal/intermediate adversarial
 
 | Parameter (default) | Meaning and impact |
 |---|---|
-| `lambda_smooth=0.4` | Penalizes mean squared changes between consecutive velocities. Higher values smooth the learned path but can overconstrain texture transport. |
+| `lambda_smooth=0.4` | On. Penalizes mean squared changes between consecutive velocities of the training unroll. Higher values smooth the learned path but can overconstrain texture transport. |
 | `lambda_straight=0.0` | Penalizes deviation of each step velocity from the detached endpoint displacement. It directly encourages straight trajectories. |
 | `sigma_dc=0.14` | Standard deviation of scalar/spatial DC offsets. `0` restores a plain IID Gaussian prior; larger values broaden requested porosity/intensity and may leave the training distribution. |
 | `lambda_div=0.0` | Matches batch standard deviation of per-volume terminal means to `sigma_target`. Requires batches of at least two and can be noisy with small batches. |
 | `sigma_target=0.0936` | Desired cross-volume standard deviation in raw model-output space, used only when `lambda_div>0`. Estimate it consistently from the target material. |
-| `lambda_dc_anchor=0.15` | Makes local/global terminal means respond to the injected DC field. It prevents the generator from ignoring `c`; too much can sacrifice texture realism. |
+| `lambda_dc_anchor=0.15` | Makes local/global terminal means respond to the injected DC field. It prevents the generator from ignoring `c`. |
+| `dc_anchor_mode="projection"` | `projection`: the centred output is split into a part along `c` and a remainder; only the gain along `c` is held at `dc_anchor_target`, between volumes and within volumes (`dc_anchor_pool` blocks). Texture and natural porosity spread are not penalised, and batches with `c = 0` are unconstrained. `legacy`: the anchor before 30 Oct 2026, which penalised every deviation of the block means from `c` (towards a uniform output in `none` batches). |
+| `dc_anchor_target=1.0` | Output response per unit of `c`, in raw output units, held by the anchor. |
 | `div_warmup_steps=500` | Linear ramp duration for diversity and DC-anchor weights. `0` applies their full weights immediately. |
 | `spatial_dc=True` | Enables a batch-level mixture of no DC, scalar DC, and spatial DC. False always selects scalar mode, subject to `sigma_dc`. |
 | `mix_none=0.4` | Relative chance of plain IID noise, retaining unconditional sharpness. |
@@ -284,14 +289,22 @@ The generator objective is the weighted sum of terminal/intermediate adversarial
 | `use_reflow_cycle=False` | Enables alternating adversarial and ReFlow blocks inside `train.py`. False runs `n_epochs` adversarial epochs only. |
 | `adv_epochs=10` | Adversarial epochs per cycle. |
 | `reflow_epochs=10` | ReFlow regression epochs per cycle. |
-| `reflow_buffer_refresh_epochs=5` | Regenerates endpoints from the current EMA every N ReFlow epochs. Frequent refreshes track the changing model but add expensive sampling. |
+| `reflow_buffer_refresh_epochs=5` | Regenerates endpoints from the current EMA every N ReFlow epochs. Frequent refreshes track the changing model but add sampling. |
+| `reflow_teacher="unroll"` | Integrator for the buffer endpoints. `unroll`: the training Euler unroll (`unroll_steps` calls), the outputs the critic trained. `ode`: midpoint with `sampler_ode_steps` (2 calls per step), the behaviour before 30 Oct 2026. |
+| `reflow_gen_batch=16` | Batch size for generating the buffer (inference only). |
+| `reflow_gen_amp=True` | bf16 autocast while generating the buffer. |
+| `reflow_ema_decay=0.99` | EMA decay during ReFlow blocks. With 0.999 the EMA still carried about two thirds of its pre-block weights at the end of a 420-step block, so the refresh teacher and the EMA after the block lagged. |
+| `reflow_init_from_ema=True` | At the start of each ReFlow block the student is set to the teacher (the EMA). |
+| `reflow_warmup_steps=50` | Linear warmup of the fresh ReFlow optimizer at the start of each block. |
+| `reflow_t_grid_frac=0.5` | Share of regression times drawn from the times the few-step sampler queries (`k * unroll_dt`); the rest uniform. |
 | `num_cycles=3` | Number of adversarial/ReFlow block pairs. |
-| `reflow_buffer_size=256` | Number of `(x0,x1)` pairs. Larger buffers diversify regression but consume disk/RAM and make assignment quadratic in pair count. |
+| `reflow_buffer_size=1024` | Number of `(x0,x1)` pairs (about 2 GiB on disk at 64^3). Larger buffers diversify regression but consume disk/RAM and make assignment quadratic in pair count. |
 | `reflow_lr=1.5e-4` | Learning rate of the fresh AdamW optimizer used during each ReFlow block. |
-| `reflow_batch_size=6` | ReFlow regression and buffer-generation batch size; reduce on OOM. |
-| `reflow_t_eps=1e-4` | Samples regression time from `[eps, 1-eps]`, avoiding exact endpoints. |
+| `reflow_batch_size=6` | ReFlow regression batch size; reduce on OOM. |
+| `reflow_t_eps=1e-4` | Uniform regression times are drawn from `[eps, 1-eps]`. |
 | `reflow_save_every=2` | Declared in the shared arguments. Standalone `reflow.py` uses it; the integrated cycle instead checkpoints through the general `save_every` cadence. |
-| `reflow_reassign_pairs=True` | Uses a minimum-cost one-to-one source–endpoint assignment before regression. It preserves both marginals while shortening pair distances. |
+| `reflow_reassign_pairs=True` | Uses a minimum-cost one-to-one source–endpoint assignment before regression. It preserves both marginals while shortening pair distances. Logged: cost ratio and the share of pairs that changed partner, per prior mode. |
+| `reflow_reassign_within_mode=True` | Re-pairs only within one prior mode (none / scalar / spatial), so an `x0` with a spatial `c` pattern keeps an endpoint generated with one. |
 | `reflow_assignment_device="auto"` | Device for pairwise full-volume distance blocks: `auto`, `cpu`, `cuda`, or a CUDA index. The final Hungarian solver runs on the CPU matrix. |
 | `reflow_assignment_batch=8` | Block width for distance computation. Lower reduces accelerator memory; it does not reduce the full `N x N` CPU cost matrix or quadratic work. |
 

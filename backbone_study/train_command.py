@@ -111,10 +111,19 @@ def main(argv=None):
     args = {k: v for k, v in saved.items() if k in defaults and k not in RUN_FIELDS}
     for k in [k for k in args if k == "backbone" or k.startswith(("bb_", "cnx_"))]:
         args.pop(k)
+    if a.stage == "train" and "r_lazy_scale" not in saved:
+        # Runs before 30 Oct 2026 applied R1/R2 every r1_every steps WITHOUT scaling by
+        # r1_every; with the scaling now on, divide their gammas to keep the same strength.
+        every = max(1, int(saved.get("r1_every", 4)))
+        for k in ("r1_gamma", "r2_gamma"):
+            if k in args:
+                print(f"# {k}: {args[k]} without lazy scaling = {args[k] / every:g} with it "
+                      f"(same effective strength)", file=sys.stderr)
+                args[k] = args[k] / every
     if a.stage == "train":
         changed = {k: (args.get(k), v) for k, v in PROTOCOL.items() if args.get(k) != v}
         if changed:
-            print("# schedule set to the study protocol (base run had): "
+            print("# set by the study protocol (base run had): "
                   + ", ".join(f"{k}={v} ({old})" for k, (old, v) in changed.items()), file=sys.stderr)
         args.update(PROTOCOL)
         args.update(ARMS[a.arm]["train_args"])
@@ -128,7 +137,8 @@ def main(argv=None):
     parts = []
     for k in sorted(args, key=lambda k: list(defaults).index(k)):
         v = args[k]
-        if k in ("output_dir", "exp", "reflow_ckpt") or k in arm_fields or v != defaults.get(k):
+        if k in ("output_dir", "exp", "reflow_ckpt", "r1_gamma", "r2_gamma") or k in arm_fields \
+                or v != defaults.get(k):
             if isinstance(v, (tuple, list)):
                 print(f"# note: --{k} is a tuple; check `python {script} --help` for its syntax", file=sys.stderr)
             parts.append(f"--{k} {cli_value(v)}")

@@ -25,25 +25,23 @@
 # in generator_train_step.
 # ---------------------------------------------------------------------
 #
-# Fixes vs. the previous script (see accompanying notes):
-#   - policy_generate_unrolled: post-update time label is now t_k + dt
-#     (the off-by-one that was training the model to leave ~12% residual
-#     noise in final samples).
-#   - Terminal state at t=1 is ALWAYS kept and supervised against CLEAN
-#     reals (no corruption), separately from noisy intermediate states.
-#   - Generator loss = clean-terminal adversarial + small weight on
-#     noisy-intermediate adversarial + per-sample L1 feature matching on
-#     clean features + terminal binarization prior + porosity matching.
-#   - R1 computed on clean reals at t=1 (not on noise-corrupted reals).
-#   - TTUR flipped: G faster than D.
-#   - Slice coverage densified (adv_slices_per_sample: 3 -> 12).
-#   - Sampling: both the training-matched coarse Euler rollout AND a
-#     midpoint ODE solver with 64 steps are run every eval; 8 figures
-#     saved per epoch (sampler x {ema,raw} x {raw,normalized}).
-#   - Each figure shows 3 planes (XY, XZ, YZ) as subfigures, and inside
-#     each subfigure a 4x4 grid of auto-spaced slices along that axis.
-#   - Intensity histogram + structural descriptors (chord length, lineal
-#     path, pore size, two-point correlation) ported from the DDPM code.
+# What the defaults train (30 Oct 2026):
+#   - Generator: 8-step Euler unroll from x0 = eps + c (prior mixture none /
+#     scalar / spatial), full backprop; loss = terminal adversarial loss on 12
+#     slices per volume (4 per plane, critic time fixed at t = 1)
+#     + lambda_smooth * velocity smoothness + lambda_dc_anchor * DC anchor
+#     (projection form). Intermediate adversarial, feature matching,
+#     binarisation and porosity losses exist but are off (weights 0).
+#   - Critic: plane- and time-conditioned 2D discriminator, spectral norm,
+#     gan_loss "nonsat" (independent logistic) or "rpgan" (relativistic
+#     pairing), lazy R1 on reals and R2 on fakes every r1_every steps, scaled
+#     by r1_every. TTUR with the generator faster than the critic.
+#   - Cycle: adv_epochs adversarial then reflow_epochs ReFlow per cycle. ReFlow
+#     buffer endpoints from the EMA teacher with the training integrator,
+#     re-paired within each prior mode by minimum-cost assignment, regression
+#     on straight paths, student initialised from the teacher.
+#   - Sampling at eval: training Euler rollout and midpoint ODE
+#     (sampler_ode_steps), every eval_every epochs.
 # =====================================================================
 
 from __future__ import annotations
@@ -82,11 +80,16 @@ from flow_matching.models.backbones import (
     BACKBONES, build_flow_from_args, describe_global_ops, write_backbone_json,
 )
 from flow_matching.solver import ModelWrapper, ODESolver
+from flow_matching.training_utils import (
+    assign_pairs, dc_anchor_legacy, dc_anchor_projection, lr_schedule_epochs, reflow_t_sample,
+)
 from flow_matching.utils import model_size_summary, set_seed
 from flow_matching.discriminator import (
     ConditionalDiscriminator2D,
     discriminator_loss_nonsat,
     generator_loss_nonsat,
+    discriminator_loss_relativistic,
+    generator_loss_relativistic,
     r1_regularization,
     extract_oriented_slices,
 )
@@ -170,9 +173,18 @@ class ScriptArguments:
     disc_learning_rate: float = 2.5e-5 # discriminator
 
     # Adversarial / regularization
-    r1_gamma: float = 5.0            # (was 1.0)
-    r2_gamma: float = 5.0 
+    # gan_loss: "nonsat" = independent logistic losses (what every run up to Oct 2026
+    # trained with); "rpgan" = relativistic pairing (R3GAN), reals paired to fakes by plane.
+    gan_loss: str = "nonsat"
+    # R1 (reals) and R2 (fakes) are computed every r1_every steps (lazy). With
+    # r_lazy_scale the penalty is multiplied by r1_every, so r1_gamma / r2_gamma are
+    # the true per-step strengths (StyleGAN2 convention). Runs before 30 Oct 2026
+    # used gamma 5 WITHOUT the scaling, i.e. an effective 5 / 4 = 1.25: the defaults
+    # below reproduce that strength with honest numbers.
+    r1_gamma: float = 1.25
+    r2_gamma: float = 1.25
     r1_every: int = 4
+    r_lazy_scale: bool = True
     n_critic: int = 1
 
     # Adversarial weights
@@ -235,13 +247,16 @@ class ScriptArguments:
     grad_clip_G: float = 5.0
     grad_clip_D: float = 5.0
 
-    # LR schedule
+    # LR schedule (steps only in adversarial epochs)
     warmup_epochs: int = 5
     lr_schedule: str = "cosine"
+    lr_schedule_epochs: int = 0       # cosine length in adversarial epochs; 0 = all adversarial epochs
+                                      # of the plan (num_cycles * adv_epochs with the reflow cycle).
+                                      # Runs before 30 Oct 2026 used n_epochs (90), so the LR ended at ~45%.
 
     # Resume / cadence
     resume: bool = True
-    eval_every: int = 1
+    eval_every: int = 5               # figures + descriptors (midpoint sampling, PoreSpy); no effect on training
     save_every: int = 5
     grad_log_every: int = 0
 
@@ -251,9 +266,9 @@ class ScriptArguments:
     flow_diag_spectrum_low_k: int = 8
     flow_diag_spectrum_high_k: int = 16
 
-    # ---- Trajectory regularizers (B1/B2). Default 0.0 = inactive. ----
-    lambda_smooth: float = 0.4       # B2: mean_k ||v_{k+1} - v_k||^2  (terrain-safe)
-    lambda_straight: float = 0.0     # B1: mean_k ||v_k - (z_T - z_0).detach()||^2
+    # ---- Trajectory regularizers (adversarial phase). ----
+    lambda_smooth: float = 0.4       # B2, ON: velocity smoothness, mean_k ||v_{k+1} - v_k||^2 over the unroll
+    lambda_straight: float = 0.0     # B1, off: mean_k ||v_k - (z_T - z_0).detach()||^2
 
     # ---- Per-voxel monotonicity sina plot (once per epoch) ----
     pv_n_volumes: int = 2
@@ -265,16 +280,27 @@ class ScriptArguments:
     reflow_epochs: int = 10
     reflow_buffer_refresh_epochs: int = 5
     num_cycles: int = 3
-    reflow_buffer_size: int = 256
+    reflow_buffer_size: int = 1024
     reflow_lr: float = 1.5e-4
     reflow_batch_size: int = 6
     reflow_t_eps: float = 1e-4
     reflow_save_every: int = 2
+    # Teacher endpoints for the buffer: "unroll" = the training integrator (Euler,
+    # unroll_steps x unroll_dt), whose outputs are what the critic trained; "ode" =
+    # midpoint with sampler_ode_steps (64 -> 128 calls; the behaviour before 30 Oct 2026).
+    reflow_teacher: str = "unroll"
+    reflow_gen_batch: int = 16        # batch for generating the buffer (inference only)
+    reflow_gen_amp: bool = True       # bf16 autocast for generating the buffer
+    reflow_ema_decay: float = 0.99    # EMA decay during reflow blocks (0.999 left the EMA ~66% pre-block)
+    reflow_init_from_ema: bool = True # the student starts from the teacher (the EMA), as in rectified flow
+    reflow_warmup_steps: int = 50     # linear LR warmup of the fresh reflow optimizer, per block
+    reflow_t_grid_frac: float = 0.5   # share of regression t drawn from the sampler's query times (k * unroll_dt)
     # ReFlow source--endpoint reassignment (thesis/paper coupling).
     # After each EMA buffer refresh, solve
     #   pi* = argmin_pi sum_i ||x0_i - x1_{pi(i)}||_2^2
     # over the complete buffer, then regress on (x0_i, x1_{pi*(i)}).
     reflow_reassign_pairs: bool = True
+    reflow_reassign_within_mode: bool = True  # only re-pair within one prior mode (none / scalar / spatial)
     reflow_assignment_device: str = "auto"   # auto | cpu | cuda | cuda:0 ...
     reflow_assignment_batch: int = 8          # distance-computation block size
 
@@ -332,6 +358,12 @@ class ScriptArguments:
     dc_anchor_pool: int = 4          # avg-pool kernel for the LOCAL anchor when
                                      # spatial_dc=True (~ the conditioning eval scale).
                                      # 1 or spatial_dc=False -> global-mean anchor.
+    # "projection": penalise only the part of the output that follows c (between and
+    # within volumes), so texture and natural porosity spread are free. "legacy": the
+    # anchor before 30 Oct 2026, which also pushed every 4^3 block towards the c field
+    # (towards a uniform output in "none" batches).
+    dc_anchor_mode: str = "projection"
+    dc_anchor_target: float = 1.0    # output response per unit c (raw output units)
 
 # =====================================================================
 # Checkpoint helpers
@@ -775,6 +807,14 @@ def discriminator_train_step(
     t_terminal = torch.ones(fake_terminal_slices.size(0), device=device, dtype=torch.float32)
     t_terminal_real = torch.ones(real_clean_slices.size(0), device=device, dtype=torch.float32)
 
+    rpgan = getattr(args, "gan_loss", "nonsat") == "rpgan"
+    if rpgan:
+        # Relativistic pairing compares a real and a fake slice of the SAME plane,
+        # since the critic is conditioned on the plane.
+        real_clean_slices, real_clean_pids, _ = _pair_reals_to_plane(
+            real_clean_slices, real_clean_pids, fake_terminal_pids)
+        t_terminal_real = torch.ones(real_clean_slices.size(0), device=device, dtype=torch.float32)
+
     with autocast(
         device_type=device.type,
         dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
@@ -787,7 +827,10 @@ def discriminator_train_step(
             timesteps=t_terminal,
             plane_ids=fake_terminal_pids.detach(),
         )
-        d_loss_terminal = discriminator_loss_nonsat(real_term_scores, fake_term_scores)
+        if rpgan:
+            d_loss_terminal = discriminator_loss_relativistic(real_term_scores, fake_term_scores)
+        else:
+            d_loss_terminal = discriminator_loss_nonsat(real_term_scores, fake_term_scores)
 
         # ---- Intermediate (noisy) ----
         if has_inter:
@@ -797,7 +840,9 @@ def discriminator_train_step(
                 timesteps=fake_inter_t.detach(),
                 plane_ids=fake_inter_pids.detach(),
             )
-            d_loss_inter = discriminator_loss_nonsat(real_inter_scores, fake_inter_scores)
+            # rpgan pairs by index here: the corrupted reals share each fake's time t.
+            d_loss_inter = (discriminator_loss_relativistic if rpgan else discriminator_loss_nonsat)(
+                real_inter_scores, fake_inter_scores)
         else:
             d_loss_inter = torch.zeros((), device=device)
             real_inter_scores = torch.zeros((), device=device)
@@ -824,7 +869,10 @@ def discriminator_train_step(
             plane_ids=fake_terminal_pids.detach(),
         )
 
-    loss_D_total = d_loss.float() + 0.5 * args.r1_gamma * r1.float() + 0.5 * args.r2_gamma * r2.float()
+    # Lazy regularisation: applied every r1_every steps, so scale it by r1_every
+    # (r_lazy_scale) to keep r1_gamma / r2_gamma the true per-step strengths.
+    lazy = float(args.r1_every) if (getattr(args, "r_lazy_scale", False) and args.r1_every > 0) else 1.0
+    loss_D_total = d_loss.float() + lazy * (0.5 * args.r1_gamma * r1.float() + 0.5 * args.r2_gamma * r2.float())
 
     scaler_D.scale(loss_D_total).backward()
     scaler_D.unscale_(optimizer_D)
@@ -1181,7 +1229,17 @@ def generator_train_step(
     ):
         # Terminal adversarial loss (dominant)
         fake_scores_term = disc(fake_terminal_slices, timesteps=t_terminal, plane_ids=fake_terminal_pids)
-        loss_adv_term = generator_loss_nonsat(fake_scores_term)
+        if getattr(args, "gan_loss", "nonsat") == "rpgan":
+            if has_inter:
+                raise ValueError("gan_loss=rpgan supports the terminal loss only "
+                                 "(set lambda_adv_inter=0 and loss_frac=0)")
+            paired_real, paired_pids, _ = _pair_reals_to_plane(
+                real_clean_slices, real_clean_pids, fake_terminal_pids)
+            with torch.no_grad():
+                real_scores_term = disc(paired_real, timesteps=t_terminal, plane_ids=paired_pids)
+            loss_adv_term = generator_loss_relativistic(real_scores_term.detach(), fake_scores_term)
+        else:
+            loss_adv_term = generator_loss_nonsat(fake_scores_term)
 
         # Intermediate adversarial loss (secondary)
         if has_inter:
@@ -1289,25 +1347,16 @@ def generator_train_step(
                 batch_spread_val = float(batch_spread.item())
 
             if args.lambda_dc_anchor > 0.0 and c_field is not None and args.sigma_dc > 0.0:
-                # Tie the LOCAL output mean to the injected LOCAL c. For a scalar
-                # (constant) c-field this reduces to the global-mean anchor; for a
-                # spatial c-field it teaches local DC responsiveness (the
-                # training-time version of the conditioning metric). Both are
-                # mean-centered so the anchor constrains only c-driven variation,
-                # not the dataset mean (which loss_por owns).
-                if getattr(args, "spatial_dc", False) and args.dc_anchor_pool > 1:
-                    k = int(args.dc_anchor_pool)
-                    pooled_out = F.avg_pool3d(z_terminal_vol.float(), kernel_size=k)
-                    pooled_c = F.avg_pool3d(c_field.float(), kernel_size=k)
-                    loss_dc_anchor = (
-                        (pooled_out - pooled_out.mean()) - (pooled_c - pooled_c.mean())
-                    ).pow(2).mean()
+                # Tie the output's response to the injected c (global and local) to
+                # dc_anchor_target. "projection" constrains only the c-driven part of
+                # the output; "legacy" also flattened texture (see training_utils).
+                pool = int(args.dc_anchor_pool) if getattr(args, "spatial_dc", False) else 1
+                if getattr(args, "dc_anchor_mode", "projection") == "legacy":
+                    loss_dc_anchor = dc_anchor_legacy(z_terminal_vol, c_field, int(args.dc_anchor_pool),
+                                                      bool(getattr(args, "spatial_dc", False)))
                 else:
-                    # scalar path: per-volume global mean vs per-volume c level
-                    c_scalar = c_field.float().reshape(c_field.size(0), -1).mean(dim=1)
-                    pvm_c = pv_mean - pv_mean.mean()
-                    c_c = c_scalar - c_scalar.mean()
-                    loss_dc_anchor = (pvm_c - c_c).pow(2).mean()
+                    loss_dc_anchor = dc_anchor_projection(z_terminal_vol, c_field, pool=pool,
+                                                          target_gain=float(args.dc_anchor_target))
 
         # Linear warmup on the diversity/anchor weights (avoids a spread shock
         # early when the generator is still finding the mean).
@@ -1887,30 +1936,43 @@ def generate_reflow_buffer(
     buffer_dir: Path,
 ) -> int:
     """
-    Generate `args.reflow_buffer_size` (x0, x1) pairs from the EMA model using
-    the midpoint sampler, stored sharded on DISK (not VRAM). x0 is noise, x1 is
-    the EMA endpoint.
+    Generate `args.reflow_buffer_size` (x0, x1) pairs from the EMA teacher,
+    stored sharded on DISK (not VRAM). x0 is the prior sample, x1 the teacher's
+    endpoint; each shard also records the prior mode of its x0.
 
-    CRITICAL: x0 is drawn from the SAME DC-decomposed prior as adversarial
-    training (eps + c*1). If the buffer used a plain iid prior while adv
-    training injected DC variance, reflow would self-distill the model back
-    onto the zero-DC-variance manifold and erase the diversity fix (this is
-    why reflow was previously the worst phase for cross-volume spread).
+    x0 is drawn from the SAME DC-decomposed prior as adversarial training
+    (eps + c, mixture none / scalar / spatial): with a plain iid prior, reflow
+    would self-distill the model back onto the zero-DC-variance manifold.
+
+    Teacher integrator (args.reflow_teacher):
+      "unroll": the training integrator (Euler, unroll_steps x unroll_dt). The
+                critic only ever scored these endpoints, so this is the output
+                distribution the adversarial phase made realistic; 8 calls.
+      "ode":    midpoint with sampler_ode_steps (64 -> 128 calls), the endpoints
+                of the continuous ODE, which no loss scored directly.
+    Generation runs at reflow_gen_batch, under bf16 autocast if reflow_gen_amp.
     """
     buffer_dir.mkdir(parents=True, exist_ok=True)
     for f in buffer_dir.glob("*.pt"):
         f.unlink()
     n_total = args.reflow_buffer_size
-    bs = args.reflow_batch_size
+    bs = max(1, int(getattr(args, "reflow_gen_batch", 0) or args.reflow_batch_size))
+    teacher = getattr(args, "reflow_teacher", "ode")
+    if teacher not in ("unroll", "ode"):
+        raise ValueError(f"reflow_teacher must be 'unroll' or 'ode', got {teacher!r}")
+    amp = bool(getattr(args, "reflow_gen_amp", False)) and device.type == "cuda"
+    ema_model.eval()
     shard, written = 0, 0
     while written < n_total:
         n = min(bs, n_total - written)
-        # Same prior as adversarial training (mixture when spatial_dc is on),
-        # so reflow does not self-distill the model off the learned DC manifold.
-        x0, _c, _mode = sample_prior_mixture(n, input_shape, device, args)
-        x1 = rollout_ode_midpoint(args, ema_model, x0)
+        x0, _c, mode = sample_prior_mixture(n, input_shape, device, args)
+        with torch.no_grad(), autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
+            if teacher == "unroll":
+                x1 = rollout_training_euler(args, ema_model, x0)
+            else:
+                x1 = rollout_ode_midpoint(args, ema_model, x0)
         torch.save(
-            {"x0": x0.detach().cpu(), "x1": x1.detach().cpu()},
+            {"x0": x0.detach().float().cpu(), "x1": x1.detach().float().cpu(), "mode": mode},
             buffer_dir / f"shard_{shard:05d}.pt",
         )
         written += n
@@ -1971,7 +2033,13 @@ def reassign_reflow_buffer(args, buffer_dir: Path) -> dict[str, float]:
     The source and endpoint marginals are left unchanged. Only the one-to-one
     coupling is replaced by the minimum-total squared-Euclidean assignment:
 
-        pi* = argmin_pi sum_i ||x0_i - x1_{pi(i)}||_2^2.
+        pi* = argmin_pi sum_i ||x0_i - x1_{pi(i)}||_2^2,
+
+    within each prior mode when reflow_reassign_within_mode (an x0 carrying a
+    spatial c pattern is then never paired with an endpoint generated without
+    one). Logged: total cost before / after, and the share of pairs that
+    changed partner, overall and per mode. A moved pair is a target the network
+    cannot infer from its x0; if many move, compare a cycle with reassignment off.
 
     The endpoint population is first copied to CPU, so the original endpoint
     set remains available while individual shard files are rewritten in place.
@@ -1982,10 +2050,12 @@ def reassign_reflow_buffer(args, buffer_dir: Path) -> dict[str, float]:
 
     # First pass: validate the buffer and establish global offsets.
     counts: list[int] = []
+    modes: list[str] = []
     sample_shape = None
     endpoint_dtype = None
     for sp in shard_paths:
         d = torch.load(sp, map_location="cpu")
+        modes += [str(d.get("mode", "unknown"))] * int(d["x0"].size(0))
         if "x0" not in d or "x1" not in d:
             raise KeyError(f"ReFlow shard {sp} does not contain x0/x1")
         x0, x1 = d["x0"], d["x1"]
@@ -2042,15 +2112,19 @@ def reassign_reflow_buffer(args, buffer_dir: Path) -> dict[str, float]:
 
     # The original generated coupling is the diagonal: endpoint i came from x0_i.
     original_total_cost = float(np.trace(cost))
-    row_ind, col_ind = linear_sum_assignment(cost)
-    if len(row_ind) != total:
-        raise RuntimeError(
-            f"Hungarian assignment returned {len(row_ind)} rows for {total} pairs"
-        )
-
-    permutation = np.empty(total, dtype=np.int64)
-    permutation[row_ind] = col_ind
-    reassigned_total_cost = float(cost[row_ind, col_ind].sum())
+    within = bool(getattr(args, "reflow_reassign_within_mode", False))
+    modes_arr = np.asarray(modes)
+    permutation = assign_pairs(cost, groups=modes_arr if within else None)
+    if not np.array_equal(np.sort(permutation), np.arange(total)):
+        raise RuntimeError("reassignment did not return a permutation")
+    reassigned_total_cost = float(cost[np.arange(total), permutation].sum())
+    moved = permutation != np.arange(total)
+    moved_stats = {"moved_fraction": float(moved.mean()),
+                   "cross_mode_fraction": float((modes_arr != modes_arr[permutation]).mean())}
+    for m in np.unique(modes_arr):
+        sel = modes_arr == m
+        moved_stats[f"moved_fraction_{m}"] = float(moved[sel].mean())
+        moved_stats[f"n_{m}"] = float(sel.sum())
     cost_ratio = (
         reassigned_total_cost / original_total_cost
         if original_total_cost > 0.0 else float("nan")
@@ -2059,7 +2133,10 @@ def reassign_reflow_buffer(args, buffer_dir: Path) -> dict[str, float]:
     print(
         "  reassignment solved: "
         f"original={original_total_cost:.6e}, "
-        f"reassigned={reassigned_total_cost:.6e}, ratio={cost_ratio:.6f}"
+        f"reassigned={reassigned_total_cost:.6e}, ratio={cost_ratio:.6f}, "
+        f"pairs moved {moved_stats['moved_fraction']:.1%} "
+        f"(within mode: {within}; "
+        + ", ".join(f"{m} {moved_stats[f'moved_fraction_{m}']:.1%}" for m in np.unique(modes_arr)) + ")"
     )
 
     # Rewrite only x1. x0 and all other shard contents are preserved.
@@ -2075,6 +2152,7 @@ def reassign_reflow_buffer(args, buffer_dir: Path) -> dict[str, float]:
         "original_total_cost": original_total_cost,
         "reassigned_total_cost": reassigned_total_cost,
         "cost_ratio": cost_ratio,
+        **moved_stats,
     }
 
 class _ReflowBufferDataset(torch.utils.data.Dataset):
@@ -2111,13 +2189,21 @@ def reflow_regression_epoch(
     device: torch.device,
     experiment,
     global_step: int,
+    scheduler_R=None,
+    ema_decay: float | None = None,
 ) -> int:
     """
     One epoch of analytic Rectified-Flow regression over the (x0,x1) buffer.
     Objective: || v_theta(x_t, t) - (x1 - x0) ||^2  with x_t = (1-t) x0 + t x1,
-    t ~ U(eps, 1-eps), one UNet forward per minibatch (NOT unrolled).
-    Updates flow + EMA. Returns the new global_step.
+    one network call per minibatch (NOT unrolled). t ~ U(eps, 1-eps), except a
+    share reflow_t_grid_frac drawn from the times the few-step sampler queries
+    (k * unroll_dt). Updates flow + EMA (decay: ema_decay, else
+    reflow_ema_decay, else ema_decay of the run). Returns the new global_step.
     """
+    if ema_decay is None:
+        ema_decay = float(getattr(args, "reflow_ema_decay", 0.0) or args.ema_decay)
+    grid = torch.arange(args.unroll_steps, dtype=torch.float32) * args.unroll_dt
+    grid_frac = float(getattr(args, "reflow_t_grid_frac", 0.0))
     ds = _ReflowBufferDataset(buffer_dir)
     loader = DataLoader(
         ds, batch_size=args.reflow_batch_size, shuffle=True, drop_last=True,
@@ -2129,7 +2215,7 @@ def reflow_regression_epoch(
         x0 = x0.to(device, non_blocking=True)
         x1 = x1.to(device, non_blocking=True)
         bsz = x0.size(0)
-        t = torch.rand(bsz, device=device) * (1.0 - 2 * args.reflow_t_eps) + args.reflow_t_eps
+        t = reflow_t_sample(bsz, device, args.reflow_t_eps, grid, grid_frac)
         t_b = t.view(-1, 1, 1, 1, 1)
         x_t = (1.0 - t_b) * x0 + t_b * x1
         target_v = x1 - x0
@@ -2148,9 +2234,11 @@ def reflow_regression_epoch(
         torch.nn.utils.clip_grad_norm_(flow.parameters(), max_norm=args.grad_clip_G)
         scaler_R.step(optimizer_R)
         scaler_R.update()
+        if scheduler_R is not None:
+            scheduler_R.step()
 
         if global_step >= args.ema_start_step:
-            update_ema(flow_ema, flow, args.ema_decay)
+            update_ema(flow_ema, flow, ema_decay)
 
         experiment.log_metrics({"reflow/loss": float(loss_reflow.item())}, step=global_step)
         pbar.set_postfix({"reflow_mse": f"{loss_reflow.item():.4f}"})
@@ -2254,7 +2342,10 @@ def train(args: ScriptArguments):
 
     # ---- LR schedulers ----
     steps_per_epoch = len(dataloader)
-    total_steps = steps_per_epoch * args.n_epochs
+    sched_epochs = lr_schedule_epochs(args)
+    total_steps = steps_per_epoch * sched_epochs
+    print(f"LR schedule: {args.lr_schedule} over {sched_epochs} adversarial epochs "
+          f"({total_steps} steps, warmup {args.warmup_epochs} epochs)")
     warmup_steps = steps_per_epoch * args.warmup_epochs
     scheduler_G = build_lr_scheduler(optimizer_G, total_steps, warmup_steps, args.lr_schedule)
     scheduler_D = build_lr_scheduler(optimizer_D, total_steps, warmup_steps, args.lr_schedule)
@@ -2565,6 +2656,7 @@ def train(args: ScriptArguments):
 
             # ---- G step ----
             should_log_grads = (args.grad_log_every > 0 and (global_step % args.grad_log_every == 0))
+            disc.requires_grad_(False)   # the G step needs no critic weight gradients
             g_metrics = generator_train_step(
                 args, flow, disc, optimizer_G, scaler_G,
                 fake_terminal_slices=fake_term_slices,
@@ -2584,6 +2676,7 @@ def train(args: ScriptArguments):
                 experiment=experiment,
                 global_step=global_step,
             )
+            disc.requires_grad_(True)
 
             # EMA
             if global_step >= args.ema_start_step:
@@ -2697,9 +2790,19 @@ def train(args: ScriptArguments):
         nonlocal global_step
         buffer_dir = output_dir / "reflow_buffer"
         offload_path = _offload_disc_to_disk()
-        # Fresh optimizer + scaler for the reflow objective (do NOT reuse adv Adam state).
+        # Student starts from the teacher (the EMA), as in rectified flow; the raw
+        # weights are otherwise a step ahead of the teacher they regress onto.
+        # (Only at the start of a block: a run resumed inside the block keeps its student.)
+        if getattr(args, "reflow_init_from_ema", False) and start_local_epoch == 0:
+            flow.load_state_dict(flow_ema.state_dict())
+        # Fresh optimizer + scaler for the reflow objective (do NOT reuse adv Adam state),
+        # with a short linear warmup so the first Adam steps do not jolt the model.
         optimizer_R = torch.optim.AdamW(flow.parameters(), lr=args.reflow_lr, betas=(0.9, 0.99))
         scaler_R = GradScaler("cuda", enabled=(args.use_amp and device.type == "cuda"))
+        scheduler_R = None
+        if int(getattr(args, "reflow_warmup_steps", 0)) > 0:
+            from torch.optim.lr_scheduler import LinearLR
+            scheduler_R = LinearLR(optimizer_R, start_factor=0.1, total_iters=int(args.reflow_warmup_steps))
         # Target generator = a frozen copy of the current EMA.
         target_gen = copy.deepcopy(flow_ema).to(device)
         target_gen.requires_grad_(False); target_gen.eval()
@@ -2719,12 +2822,8 @@ def train(args: ScriptArguments):
                     if args.reflow_reassign_pairs:
                         assign_stats = reassign_reflow_buffer(args, buffer_dir)
                         try:
-                            experiment.log_metrics({
-                                "reflow_assignment/n_pairs": assign_stats["n_pairs"],
-                                "reflow_assignment/original_total_cost": assign_stats["original_total_cost"],
-                                "reflow_assignment/reassigned_total_cost": assign_stats["reassigned_total_cost"],
-                                "reflow_assignment/cost_ratio": assign_stats["cost_ratio"],
-                            }, step=global_step)
+                            experiment.log_metrics({f"reflow_assignment/{k}": v for k, v in assign_stats.items()},
+                                                   step=global_step)
                         except Exception as e:
                             print(f"  reassignment metrics not logged: {e}")
                     else:
@@ -2732,11 +2831,12 @@ def train(args: ScriptArguments):
                 global_step = reflow_regression_epoch(
                     args, flow, flow_ema, optimizer_R, scaler_R,
                     buffer_dir, device, experiment, global_step,
+                    scheduler_R=scheduler_R,
                 )
                 ge += 1
                 do_epoch_end(ge, phase="reflow")
         finally:
-            del target_gen, optimizer_R, scaler_R
+            del target_gen, optimizer_R, scaler_R, scheduler_R
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             _reload_disc_from_disk(offload_path)

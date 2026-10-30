@@ -10,6 +10,27 @@ of 10 adversarial + 10 reflow epochs (`PROTOCOL` in `arms.py`). There is no sepa
 `reflow.py` step. The old base E100 (E90 + a standalone `reflow.py` run) is therefore not
 an arm; it stays as a reference card.
 
+**Training fixes (30 Oct 2026), applied to every arm by `PROTOCOL`:**
+- DC anchor in projection form: only the output's response to c is held; texture and
+  natural porosity spread are free (the old anchor flattened 4^3-block porosity).
+- Lazy R1/R2 scaled by `r1_every`. `train_command.py` converts the base run's gammas
+  (5 -> 1.25), so the effective strength is unchanged.
+- Cosine LR over the 50 adversarial epochs (it ended at ~45% before); LR fast-forward on
+  resume counts adversarial steps only.
+- ReFlow: buffer endpoints from the training integrator (Euler-8, the outputs the critic
+  trained) instead of midpoint-64; 1024 pairs generated at batch 16 in bf16; re-pairing
+  only within a prior mode, with the share of moved pairs logged; EMA decay 0.99 during
+  reflow; student initialised from the teacher; 50-step warmup; half the regression times
+  drawn from the sampler's query times.
+- Evaluation every 5 epochs; no critic weight gradients in the generator step.
+- `gan_loss` switch: `nonsat` (as before) or `rpgan` (what the paper describes).
+- Velocity smoothness (`lambda_smooth` 0.4) stays on.
+
+None of this is in the old E100, so the reproduction check against the old E90 no longer
+applies. Instead, check for code drift by running one adversarial epoch with the old
+settings (`--dc_anchor_mode legacy --reflow_teacher ode --lr_schedule_epochs 90`), and
+compare its loss curves with epoch 1 of the old run in Comet.
+
 | Arm | `--backbone` | Whole-volume operations | Training |
 |---|---|---|---|
 | A base U-Net | `unet_base` | GroupNorm(48), global attention in the middle block | new run (same network as the old E100) |
@@ -43,12 +64,14 @@ blocks.
 | `backbone_study/forward.py` | `--forward` adapter and factories for the toolkit's `cost_benchmark.py`. |
 | `backbone_study/erf.py` | Effective receptive field per network call, plus the noise-swap reach of the full sampler. |
 | `backbone_study/compare.py` | Side-by-side table and figures: cost, training cost, receptive field, quality. |
-| `backbone_study/test_backbones.py` | CPU checks: A's keys match E100, every arm runs forward and backward at several sizes, checkpoints round-trip, parameter budget is within ±10%. |
+| `backbone_study/test_backbones.py` | CPU checks: A's keys match E100, every arm runs forward and backward at several sizes, B builds at any width, checkpoints round-trip, parameter budget is within ±10%. |
+| `flow_matching/training_utils.py`, `backbone_study/test_training_utils.py` | The anchor (projection and legacy), within-mode reassignment, reflow time sampling, LR length; and their CPU checks. |
 
 ## 0. Once per machine
 
 ```bash
-python -m pytest backbone_study/test_backbones.py -q      # or: python backbone_study/test_backbones.py
+python backbone_study/test_backbones.py          # or: python -m pytest backbone_study -q
+python backbone_study/test_training_utils.py
 ```
 
 In `generate_experiments.py`, or your `generate_experiments_base.py`, replace the whole
