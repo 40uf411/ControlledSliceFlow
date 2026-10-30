@@ -1438,6 +1438,20 @@ def _pair_reals_to_plane(
 # =====================================================================
 # LR schedule
 # =====================================================================
+def _adversarial_epochs_completed(args, completed_epochs: int) -> int:
+    """Adversarial epochs among the first `completed_epochs` of the phase plan
+    (all of them without the reflow cycle)."""
+    if not args.use_reflow_cycle:
+        return int(completed_epochs)
+    n, left = 0, int(completed_epochs)
+    for _ in range(args.num_cycles):
+        a = min(left, args.adv_epochs); n += a; left -= a
+        r = min(left, args.reflow_epochs); left -= r
+        if left <= 0:
+            break
+    return n
+
+
 def build_lr_scheduler(optimizer, total_steps, warmup_steps, schedule="cosine"):
     if schedule == "none":
         return None
@@ -2394,9 +2408,13 @@ def train(args: ScriptArguments):
                 resume_path, flow, device, optimizer_G, disc, optimizer_D, flow_ema,
             )
             print(f"Resumed from {resume_path} | epoch={start_epoch}, step={global_step}")
+            # The schedules step once per ADVERSARIAL step; global_step also counts reflow
+            # steps, so fast-forwarding by global_step put a resumed run ahead of an
+            # uninterrupted one. Fast-forward by the adversarial steps actually taken.
+            n_sched = _adversarial_epochs_completed(args, start_epoch) * steps_per_epoch
             for sched in [scheduler_G, scheduler_D]:
                 if sched:
-                    for _ in range(global_step):
+                    for _ in range(n_sched):
                         sched.step()
 
     # =================================================================

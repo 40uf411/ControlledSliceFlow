@@ -14,11 +14,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flow_matching.models.backbones import backbone_config_from_args  # noqa: E402
 
+# Training schedule shared by every arm, A included: 100 epochs straight in train.py,
+# 5 cycles of 10 adversarial + 10 reflow epochs, no separate reflow.py step.
+# train_command.py applies these on top of the base run's saved settings.
+PROTOCOL: dict = {"use_reflow_cycle": True, "num_cycles": 5, "adv_epochs": 10, "reflow_epochs": 10}
+
 ARMS: dict[str, dict] = {
     "A_unet_base": {
         "label": "A base U-Net",
         "train_args": {"backbone": "unet_base"},
-        "note": "existing E100 checkpoint, no retraining",
+        "note": "retrained with the 100-epoch protocol (the old E100 was E90 + a separate reflow.py run)",
     },
     "B_unet_local": {
         "label": "B modified base",
