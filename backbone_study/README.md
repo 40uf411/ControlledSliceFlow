@@ -71,9 +71,28 @@ root are the ones that material was trained with.
   the batch and leave gradient checkpointing on (`unet_use_checkpoint True`, the
   default; it also covers the ConvNeXt blocks). Changing the batch changes the protocol.
 - `train_cost.jsonl` in the output folder is the training-cost record. A was trained
-  before this logging existed. Its training cost comes from a short timing run: the same
-  command with `--backbone unet_base`, a new output dir, and `--n_epochs 2` (or one
-  adversarial and one reflow epoch if you run the cycle).
+  before this logging existed. Its training cost comes from a short timing run: the
+  `--arm A_unet_base` command into a new output dir, with `--num_cycles 1 --adv_epochs 1
+  --reflow_epochs 1` (one epoch of each phase).
+
+### Last step: E90 -> E100 with the standalone reflow.py, as A
+
+A's E100 is `train.py` up to E90 (the end of an adversarial block) followed by 10 epochs
+of the standalone `reflow.py`. That step differs from the cycle's built-in reflow block:
+it starts the trainable model from the EMA weights, and the EMA restarts there. To give
+B and C the same last step, take their `ckpt_epoch_0090.pth` (the run can be stopped
+once it is written; epochs after 90 are not used) and print the reflow command from A's
+reflow settings:
+
+```bash
+python backbone_study/train_command.py --stage reflow \
+    --base-ckpt <base>/reflow_e90_to_e100/cfm/p3D/reflow_ckpt_epoch_0010.pth \
+    --reflow-from outputs_bb/convnext_v2/cfm/p3D/ckpt_epoch_0090.pth \
+    --arm C_convnext_v2 --output-dir outputs_bb/convnext_v2_e100 --exp carbonate_convnext_v2_e100
+```
+
+The model compared is `reflow_final.pth`, the file used for A. `reflow.py` writes
+`backbone.json` next to it, so every loader rebuilds the right backbone.
 
 ## 2. Sample and evaluate, as for the base model
 
@@ -81,7 +100,7 @@ The baseline runbook (`generation/RUNBOOK_baseline.md`) applies unchanged. Only 
 checkpoint and the tag change:
 
 ```bash
-python generate_baseline.py --ckpt outputs_bb/convnext_v2/cfm/p3D/ckpt_epoch_0100.pth \
+python generate_baseline.py --ckpt outputs_bb/convnext_v2_e100/cfm/p3D/reflow_final.pth \
     --model-tag convnext_v2_e100 --gt64 $CSF_GT64 --gt128 $CSF_GT128 --out-root $CSF_OUT
 .\configs\framework\run_pipelines.ps1 -Model convnext_v2_e100 -Only BL
 python scripts/baseline_card.py --reports $CSF_OUT/reports/convnext_v2_e100/baseline \
