@@ -55,6 +55,7 @@ from typing import Any, List, Sequence, Tuple
 
 import numpy as np
 import torch
+from flow_matching.models.backbones import build_flow_from_args, write_backbone_json
 from scipy.optimize import linear_sum_assignment
 from torch.amp import GradScaler
 from transformers import HfArgumentParser
@@ -489,15 +490,19 @@ def reflow_run(args: ReflowArguments):
         input_shape = (1, args.volume_size, args.volume_size, args.volume_size)
     print(f"Loaded checkpoint {ckpt_path.name} (epoch={ck_epoch}, step={ck_step}), input_shape={input_shape}")
 
+    # ---- Architecture from the checkpoint (any backbone); copied onto args so the
+    #      reflow checkpoints record the same backbone. CLI values are the fallback.
+    if saved_args:
+        sa = saved_args if isinstance(saved_args, dict) else vars(saved_args)
+        for k, v in sa.items():
+            if k == "backbone" or k.startswith(("bb_", "cnx_")) or k in ("unet_num_channels", "unet_num_res_blocks"):
+                setattr(args, k, v)
+    write_backbone_json(output_dir / "backbone.json", args, input_shape)
+    print(f"Backbone: {getattr(args, 'backbone', 'unet_base')}")
+
     # ---- Build models ----
     def _build_flow(use_checkpoint: bool):
-        return UNetModel(
-            input_shape, num_channels=args.unet_num_channels,
-            num_res_blocks=args.unet_num_res_blocks, num_classes=1,
-            class_cond=False, dims=3, attention_resolutions="999999",
-            use_checkpoint=use_checkpoint, use_fp16=False, dropout=0.0,
-            resblock_updown=False, use_scale_shift_norm=False,
-        ).to(device)
+        return build_flow_from_args(args, input_shape, use_checkpoint=use_checkpoint).to(device)
 
     flow = _build_flow(args.unet_use_checkpoint)          # trainable
     target_gen = _build_flow(False)                       # frozen target source
