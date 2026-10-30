@@ -128,20 +128,18 @@ Model tags end in `_s100` (100 epochs straight), so they never collide with the 
 
 ## 3. Cost (no training needed)
 
-Run from the repo root, with the toolkit path set:
+Run from the repo root (`$TOOLKIT` = the analysis_toolkit folder):
 
 ```bash
-for arm in unet_base unet_local convnext_v2; do
-  python $TOOLKIT/scripts/cost_benchmark.py \
-    --factory backbone_study.forward:make_model \
-    --kwargs "{\"backbone\": \"$arm\", \"input_shape\": [1, 64, 64, 64]}" \
+for arm in A B C; do
+  python $TOOLKIT/scripts/cost_benchmark.py --factory backbone_study.forward:arm_$arm \
     --forward backbone_study.forward:forward_tx \
     --sizes 64 128 256 --dtype bfloat16 --label $arm --out runs/cost_$arm.json
 done
 ```
 
-These are the builder defaults. If `arms.py` changes C's width or depths, pass the same
-kwargs here. A 256³ OOM is recorded and the sweep carries on.
+The factories build each arm exactly as `arms.py` defines it. A 256³ out-of-memory is
+recorded and the sweep carries on.
 
 ## 4. Receptive field (trained checkpoints)
 
@@ -160,11 +158,11 @@ A study file per material (relative paths resolve from the file's folder):
 ```json
 {"material": "carbonate",
  "arms": [
-  {"label": "A base U-Net", "cost": "runs/cost_unet_base.json", "erf": "runs/erf_unet_base_carbonate.json",
+  {"label": "A base U-Net", "cost": "runs/cost_A.json", "erf": "runs/erf_unet_base_carbonate.json",
    "train_cost": "outputs_bb/unet_base/cfm/p3D/train_cost.jsonl", "card": "reports/unet_base_s100/baseline/card/card.json"},
-  {"label": "B modified base", "cost": "runs/cost_unet_local.json", "erf": "runs/erf_unet_local_carbonate.json",
+  {"label": "B modified base", "cost": "runs/cost_B.json", "erf": "runs/erf_unet_local_carbonate.json",
    "train_cost": "outputs_bb/unet_local/cfm/p3D/train_cost.jsonl", "card": "reports/unet_local_s100/baseline/card/card.json"},
-  {"label": "C ConvNeXt V2", "cost": "runs/cost_convnext_v2.json", "erf": "runs/erf_convnext_v2_carbonate.json",
+  {"label": "C ConvNeXt V2", "cost": "runs/cost_C.json", "erf": "runs/erf_convnext_v2_carbonate.json",
    "train_cost": "outputs_bb/convnext_v2/cfm/p3D/train_cost.jsonl", "card": "reports/convnext_v2_s100/baseline/card/card.json"}]}
 ```
 
