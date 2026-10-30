@@ -15,7 +15,11 @@ the command stays short and the arm is explicit.
 Check the printed command against the base run's log before starting: the
 checkpoint records the final settings, not changes made between resumes.
 
-The base model E100 is E90 plus 10 epochs of the standalone reflow.py, which
+Study protocol: every arm, A included, trains 100 epochs straight (PROTOCOL in
+arms.py: 5 cycles of 10 adversarial + 10 reflow epochs), printed explicitly.
+
+--stage reflow is kept only to reproduce the OLD base E100, which was E90 plus
+10 epochs of the standalone reflow.py, which
 differs from the cycle's built-in reflow block (it starts the trainable model
 from the EMA weights, and the EMA restarts there). To give an arm the same last
 step, print the reflow.py command from one of the base run's reflow checkpoints
@@ -40,7 +44,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from backbone_study.arms import ARMS  # noqa: E402
+from backbone_study.arms import ARMS, PROTOCOL  # noqa: E402
 
 # Never copied from the base run: they name the run or the machine, or are set by the arm.
 RUN_FIELDS = {"output_dir", "exp", "resume", "do_sample", "reflow_ckpt"}
@@ -108,13 +112,18 @@ def main(argv=None):
     for k in [k for k in args if k == "backbone" or k.startswith(("bb_", "cnx_"))]:
         args.pop(k)
     if a.stage == "train":
+        changed = {k: (args.get(k), v) for k, v in PROTOCOL.items() if args.get(k) != v}
+        if changed:
+            print("# schedule set to the study protocol (base run had): "
+                  + ", ".join(f"{k}={v} ({old})" for k, (old, v) in changed.items()), file=sys.stderr)
+        args.update(PROTOCOL)
         args.update(ARMS[a.arm]["train_args"])
     else:
         args["reflow_ckpt"] = a.reflow_from
     if a.data_root:
         args["data_root"] = a.data_root
     args.update({"output_dir": a.output_dir, "exp": a.exp})
-    arm_fields = ARMS[a.arm]["train_args"] if a.stage == "train" else {}
+    arm_fields = {**PROTOCOL, **ARMS[a.arm]["train_args"]} if a.stage == "train" else {}
 
     parts = []
     for k in sorted(args, key=lambda k: list(defaults).index(k)):
