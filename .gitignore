@@ -50,7 +50,7 @@ tmp/
 
 # Local datasets
 data/
-datasets/
+# datasets/
 
 # Model checkpoints and serialized training state
 *.pt
