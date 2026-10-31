@@ -67,6 +67,14 @@ def test_unet_local_has_no_whole_volume_layers():
     assert _n(keep) == _n(base)            # same layout, norm swapped one-for-one
 
 
+def test_unet_local_any_width():
+    for w in (16, 32, 64):
+        m = build_flow((1, 32, 32, 32), "unet_local", num_channels=w)
+        assert describe_global_ops(m)["group_norm"] == 0
+        with torch.no_grad():
+            assert m(t=torch.zeros(1), x=torch.randn(1, 1, 16, 16, 16)).shape == (1, 1, 16, 16, 16)
+
+
 def test_channel_norm_is_layernorm_over_channels():
     x = torch.randn(2, 6, 3, 4, 5)
     cn = ChannelNorm(6, "layer", eps=1e-6)

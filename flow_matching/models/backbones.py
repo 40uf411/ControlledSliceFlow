@@ -130,7 +130,18 @@ def build_unet_local(input_shape, num_channels: int = 48, num_res_blocks: int = 
     The layer layout is A's, so the parameter count differs from A only by the
     removed attention block (and is identical when ``bottleneck_attn=True``).
     """
-    model = build_unet_base(input_shape, num_channels, num_res_blocks, use_checkpoint)
+    if norm != "group":
+        # Build with the per-voxel norm in place of GroupNorm(48, .), so any width works
+        # (GroupNorm(48) needs every width divisible by 48). Same parameter names.
+        from . import unet as _unet
+        original = _unet.normalization
+        _unet.normalization = lambda ch: ChannelNorm(ch, kind=norm, eps=1e-6)
+        try:
+            model = build_unet_base(input_shape, num_channels, num_res_blocks, use_checkpoint)
+        finally:
+            _unet.normalization = original
+    else:
+        model = build_unet_base(input_shape, num_channels, num_res_blocks, use_checkpoint)
 
     if norm != "group":
         replaced = 0
@@ -139,8 +150,8 @@ def build_unet_local(input_shape, num_channels: int = 48, num_res_blocks: int = 
                 if isinstance(child, nn.GroupNorm):
                     setattr(parent, name, ChannelNorm(child.num_channels, kind=norm, eps=1e-6))
                     replaced += 1
-        if replaced == 0:
-            raise RuntimeError("unet_local: no GroupNorm found to replace")
+        if replaced == 0 and not any(isinstance(m, ChannelNorm) for m in model.modules()):
+            raise RuntimeError("unet_local: no normalisation layer found")
 
     if not bottleneck_attn:
         mid = model.middle_block

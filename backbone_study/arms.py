@@ -17,7 +17,22 @@ from flow_matching.models.backbones import backbone_config_from_args  # noqa: E4
 # Training schedule shared by every arm, A included: 100 epochs straight in train.py,
 # 5 cycles of 10 adversarial + 10 reflow epochs, no separate reflow.py step.
 # train_command.py applies these on top of the base run's saved settings.
-PROTOCOL: dict = {"use_reflow_cycle": True, "num_cycles": 5, "adv_epochs": 10, "reflow_epochs": 10}
+PROTOCOL: dict = {
+    "use_reflow_cycle": True, "num_cycles": 5, "adv_epochs": 10, "reflow_epochs": 10,
+    # Training fixes of 30 Oct 2026, set explicitly so the base run's saved settings
+    # cannot put the old behaviour back (see the header of train.py):
+    "lr_schedule_epochs": 0,                 # cosine over the 50 adversarial epochs
+    "gan_loss": "nonsat",                    # as every earlier run; "rpgan" = what the paper describes
+    "r_lazy_scale": True,                    # R1/R2 scaled by r1_every (gammas converted by train_command)
+    "dc_anchor_mode": "projection",          # anchor constrains only the c-driven part of the output
+    "eval_every": 5,
+    "reflow_teacher": "unroll",              # buffer endpoints from the training integrator (8 calls)
+    "reflow_buffer_size": 1024,
+    "reflow_gen_batch": 16, "reflow_gen_amp": True,
+    "reflow_reassign_pairs": True, "reflow_reassign_within_mode": True,
+    "reflow_ema_decay": 0.99, "reflow_init_from_ema": True,
+    "reflow_warmup_steps": 50, "reflow_t_grid_frac": 0.5,
+}
 
 ARMS: dict[str, dict] = {
     "A_unet_base": {
