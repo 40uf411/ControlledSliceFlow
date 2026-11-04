@@ -88,6 +88,34 @@ def test_convnext_channels_last_is_same_maths():
     assert torch.allclose(a, b, atol=1e-5), float((a - b).abs().max())
 
 
+def test_fft_depthwise_matches_conv3d_and_grads():
+    import torch.nn.functional as F
+    from flow_matching.models.backbones import fft_depthwise_conv3d
+    torch.manual_seed(4)
+    for shape, k in (((2, 4, 16, 16, 16), 7), ((1, 3, 12, 20, 9), 5)):
+        C = shape[1]
+        x1 = torch.randn(*shape, requires_grad=True)
+        w1 = torch.randn(C, 1, k, k, k, requires_grad=True)
+        b1 = torch.randn(C, requires_grad=True)
+        x2, w2, b2 = (v.detach().clone().requires_grad_(True) for v in (x1, w1, b1))
+        ref = F.conv3d(x1, w1, b1, padding=k // 2, groups=C)
+        out = fft_depthwise_conv3d(x2, w2, b2)
+        assert torch.allclose(out, ref, atol=1e-3, rtol=1e-4), float((out - ref).abs().max())
+        g = torch.randn_like(ref)
+        ref.backward(g); out.backward(g)
+        for a, b in ((x1, x2), (w1, w2), (b1, b2)):
+            assert torch.allclose(a.grad, b.grad, atol=1e-2, rtol=1e-4), float((a.grad - b.grad).abs().max())
+    m = _randomise(build_flow((1, 32, 32, 32), "convnext_v2", depths=(1, 1, 1, 1), mid_depth=1))
+    xx, tt = torch.randn(1, 1, 16, 16, 16), torch.tensor([0.3])
+    with torch.no_grad():
+        a = m(t=tt, x=xx)
+        for blk in m.modules():
+            if hasattr(blk, "dw_impl"):
+                blk.dw_impl = "fft"
+        b = m(t=tt, x=xx)
+    assert torch.allclose(a, b, atol=1e-3), float((a - b).abs().max())
+
+
 def test_grn_matches_reference():
     torch.manual_seed(3)
     grn = GRN3d(8)

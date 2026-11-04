@@ -235,6 +235,7 @@ class ScriptArguments:
     cnx_mlp_ratio: int = 4
     cnx_grn: bool = True               # False = ConvNeXt V1-style block
     cnx_channels_last: bool = True     # depthwise conv in channels-last layout (cuDNN); same maths
+    cnx_dw_impl: str = "conv"          # depthwise 7^3 conv: "conv" (nn.Conv3d) or "fft" (same maths, cuFFT)
     cudnn_benchmark: bool = False      # torch.backends.cudnn.benchmark (fixed input sizes -> faster kernels)
     log_train_cost: bool = True        # per-epoch seconds and peak GPU memory -> train_cost.jsonl
 

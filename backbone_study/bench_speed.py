@@ -3,12 +3,14 @@
 
 1. Depthwise 3D convolution alone, at arm C's four level shapes: which kernel
    PyTorch selects and how long forward + backward take, for kernel 7 / 5 / 3,
-   contiguous vs channels-last memory layout, bf16 autocast as in training.
+   contiguous vs channels-last memory layout vs FFT (same maths, cuFFT), bf16
+   autocast as in training.
 2. One training-like generator step per arm: 8-step Euler unroll with gradients
    through every step, gradient checkpointing, bf16 autocast, batch 6 at 64^3,
    then backward. This is the bulk of an adversarial step in train.py (the
    critic and the slicing are small next to it). Arm C is timed with and without
-   the channels-last depthwise path, each with cudnn.benchmark off and on.
+   the channels-last depthwise path and with the FFT path, each with
+   cudnn.benchmark off and on.
 
     python backbone_study/bench_speed.py                      # everything
     python backbone_study/bench_speed.py --arms A C --skip-conv
@@ -29,7 +31,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backbone_study.arms import ARMS, arm_kwargs  # noqa: E402
-from flow_matching.models.backbones import build_flow  # noqa: E402
+from flow_matching.models.backbones import build_flow, fft_depthwise_conv3d  # noqa: E402
 
 ARM_KEYS = {"A": "A_unet_base", "B": "B_unet_local", "C": "C_convnext_v2"}
 
@@ -66,17 +68,23 @@ def bench_conv(batch, rows):
     for ch, size in ((48, 64), (96, 32), (192, 16), (384, 8)):
         for k in (7, 5, 3):
             conv = torch.nn.Conv3d(ch, ch, k, padding=k // 2, groups=ch).cuda()
-            for layout in ("contiguous", "channels_last"):
+            for layout in ("contiguous", "channels_last", "fft"):
                 x = torch.randn(batch, ch, size, size, size, device="cuda")
                 if layout == "channels_last":
                     x = x.contiguous(memory_format=torch.channels_last_3d)
                 x.requires_grad_(True)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    be = backend_name(x.to(torch.bfloat16), conv.weight.to(torch.bfloat16), k // 2, ch)
+                if layout == "fft":
+                    be = "cuFFT (float32)"
+                else:
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        be = backend_name(x.to(torch.bfloat16), conv.weight.to(torch.bfloat16), k // 2, ch)
 
                 def step():
                     with torch.autocast("cuda", dtype=torch.bfloat16):
-                        y = conv(x)
+                        if layout == "fft":
+                            y = fft_depthwise_conv3d(x, conv.weight, conv.bias)
+                        else:
+                            y = conv(x)
                     y.float().square().mean().backward()
 
                 try:
@@ -99,7 +107,8 @@ def bench_step(arm_letters, batch, size, unroll, repeat, rows):
     variants = []
     for a in arm_letters:
         if a == "C":
-            variants += [("C", True, "C channels-last"), ("C", False, "C contiguous (as run)")]
+            variants += [("C", "cl", "C channels-last"), ("C", "fft", "C FFT depthwise"),
+                         ("C", "contig", "C contiguous (as run)")]
         else:
             variants.append((a, None, ARMS[ARM_KEYS[a]]["label"]))
     for letter, cl, label in variants:
@@ -109,7 +118,8 @@ def bench_step(arm_letters, batch, size, unroll, repeat, rows):
         if cl is not None:
             for m in model.modules():
                 if hasattr(m, "channels_last"):
-                    m.channels_last = cl
+                    m.channels_last = (cl == "cl")
+                    m.dw_impl = "fft" if cl == "fft" else "conv"
         with torch.no_grad():   # untrained heads are zero: give the net a real output
             for p in model.parameters():
                 p.add_(torch.randn_like(p) * 0.02)
