@@ -220,18 +220,24 @@ class ConvNeXtV2Block3d(nn.Module):
 
     def __init__(self, dim: int, emb_dim: int, kernel_size: int = 7, mlp_ratio: int = 4,
                  grn: bool = True, padding_mode: str = "zeros", use_checkpoint: bool = False,
-                 channels_last: bool = True, dw_impl: str = "conv"):
+                 channels_last: bool = False, dw_impl: str = "auto"):
         super().__init__()
+        if dw_impl == "auto":
+            # Measured on the A100 (torch 2.3.1, cuDNN 8.9.2), forward + backward:
+            # FFT is faster than either Conv3d path for kernels >= 5 at every level of
+            # arm C (7^3 at 48 x 64^3: 59 ms vs 449 contiguous, 815 channels-last);
+            # for 3^3 the contiguous Conv3d is faster.
+            dw_impl = "fft" if (kernel_size >= 5 and padding_mode == "zeros") else "conv"
         if dw_impl not in ("conv", "fft"):
-            raise ValueError(f"dw_impl must be 'conv' or 'fft', got {dw_impl!r}")
+            raise ValueError(f"dw_impl must be 'auto', 'conv' or 'fft', got {dw_impl!r}")
         if dw_impl == "fft" and padding_mode != "zeros":
             raise ValueError("dw_impl='fft' supports zero padding only")
         # "conv": nn.Conv3d (cuDNN with channels-last); "fft": the same convolution by
         # FFT (fft_depthwise_conv3d), same weights, so it can be switched at any time.
         self.dw_impl = dw_impl
-        # PyTorch routes depthwise convolutions on 5-D (3D) tensors to cuDNN only in the
-        # channels-last memory format; contiguous 5-D input falls back to a much slower
-        # kernel. Same weights and maths either way; only the memory layout changes.
+        # channels_last: PyTorch routes depthwise convolutions on 5-D tensors to cuDNN only
+        # in the channels-last memory format. With cuDNN 8.9.2 that path measured 1.8-5x
+        # SLOWER than the contiguous fallback, so it is off by default. Same maths.
         self.channels_last = channels_last
         hidden = int(mlp_ratio * dim)
         self.dwconv = nn.Conv3d(dim, dim, kernel_size, padding=kernel_size // 2, groups=dim,
@@ -281,8 +287,8 @@ class ConvNeXtV2UNet3d(nn.Module):
     def __init__(self, input_shape, width: int = 48, channel_mult=(1, 2, 4, 8),
                  depths=(3, 3, 9, 3), mid_depth: int = 2, dec_depths=None,
                  kernel_size: int = 7, mlp_ratio: int = 4, grn: bool = True,
-                 padding_mode: str = "zeros", use_checkpoint: bool = False, channels_last: bool = True,
-                 dw_impl: str = "conv"):
+                 padding_mode: str = "zeros", use_checkpoint: bool = False, channels_last: bool = False,
+                 dw_impl: str = "auto"):
         super().__init__()
         in_ch = int(input_shape[0])
         dims = [int(width * m) for m in channel_mult]
@@ -350,7 +356,7 @@ class ConvNeXtV2UNet3d(nn.Module):
 def build_convnext_v2(input_shape, use_checkpoint: bool = False, width: int = 48,
                       channel_mult=(1, 2, 4, 8), depths=(3, 3, 9, 3), mid_depth: int = 2,
                       dec_depths=None, kernel_size: int = 7, mlp_ratio: int = 4, grn: bool = True,
-                      padding_mode: str = "zeros", channels_last: bool = True, dw_impl: str = "conv",
+                      padding_mode: str = "zeros", channels_last: bool = False, dw_impl: str = "auto",
                       **_unused) -> nn.Module:
     return ConvNeXtV2UNet3d(input_shape, width=width, channel_mult=channel_mult, depths=depths,
                             mid_depth=mid_depth, dec_depths=dec_depths, kernel_size=kernel_size,
@@ -418,8 +424,8 @@ def backbone_config_from_args(args, use_checkpoint: bool | None = None) -> dict[
         cfg["kernel_size"] = int(_get(args, "cnx_kernel_size", 7))
         cfg["mlp_ratio"] = int(_get(args, "cnx_mlp_ratio", 4))
         cfg["grn"] = bool(_get(args, "cnx_grn", True))
-        cfg["channels_last"] = bool(_get(args, "cnx_channels_last", True))
-        cfg["dw_impl"] = str(_get(args, "cnx_dw_impl", "conv"))
+        cfg["channels_last"] = bool(_get(args, "cnx_channels_last", False))
+        cfg["dw_impl"] = str(_get(args, "cnx_dw_impl", "auto"))
         cfg["padding_mode"] = str(_get(args, "bb_padding_mode", "zeros"))
     return cfg
 

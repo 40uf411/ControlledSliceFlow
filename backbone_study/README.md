@@ -50,7 +50,11 @@ the parameter counts and the `train.py` flags. Parameter counts:
 
 C: width 48 at full resolution (as A), widths doubling per level (48, 96, 192, 384),
 ConvNeXt-T depths (3, 3, 9, 3) in the encoder, mirrored in the decoder, plus 2 bottleneck
-blocks.
+blocks. Its 7^3 depthwise convolutions are computed by FFT (`cnx_dw_impl fft`, the same
+operation as the zero-padded Conv3d; outputs and gradients tested equal). On the A100
+(MIG 3g.40gb, torch 2.3.1, cuDNN 8.9.2) a training step of C took 47.5 s with PyTorch's
+direct depthwise kernel, 118 s through cuDNN (channels-last) and 17.0 s by FFT, against
+6.5 s for A (`bench_speed.py`, 4 Nov 2026).
 
 ## Files
 
