@@ -80,6 +80,9 @@ def test_convnext_channels_last_is_same_maths():
     m = _randomise(build_flow((1, 32, 32, 32), "convnext_v2", depths=(1, 1, 1, 1), mid_depth=1))
     x, t = torch.randn(2, 1, 16, 16, 16), torch.tensor([0.1, 0.7])
     with torch.no_grad():
+        for blk in m.modules():
+            if hasattr(blk, "channels_last"):
+                blk.dw_impl, blk.channels_last = "conv", True
         a = m(t=t, x=x)
         for blk in m.modules():
             if hasattr(blk, "channels_last"):
@@ -105,7 +108,8 @@ def test_fft_depthwise_matches_conv3d_and_grads():
         ref.backward(g); out.backward(g)
         for a, b in ((x1, x2), (w1, w2), (b1, b2)):
             assert torch.allclose(a.grad, b.grad, atol=1e-2, rtol=1e-4), float((a.grad - b.grad).abs().max())
-    m = _randomise(build_flow((1, 32, 32, 32), "convnext_v2", depths=(1, 1, 1, 1), mid_depth=1))
+    m = _randomise(build_flow((1, 32, 32, 32), "convnext_v2", depths=(1, 1, 1, 1), mid_depth=1,
+                              dw_impl="conv"))
     xx, tt = torch.randn(1, 1, 16, 16, 16), torch.tensor([0.3])
     with torch.no_grad():
         a = m(t=tt, x=xx)
@@ -113,6 +117,11 @@ def test_fft_depthwise_matches_conv3d_and_grads():
             if hasattr(blk, "dw_impl"):
                 blk.dw_impl = "fft"
         b = m(t=tt, x=xx)
+    assert all(b.dw_impl == "fft" for b in m.modules() if hasattr(b, "dw_impl"))
+    auto = build_flow((1, 32, 32, 32), "convnext_v2", depths=(1, 1, 1, 1), mid_depth=1)
+    assert all(b.dw_impl == "fft" for b in auto.modules() if hasattr(b, "dw_impl"))   # 7^3 -> fft
+    k3 = build_flow((1, 32, 32, 32), "convnext_v2", depths=(1, 1, 1, 1), mid_depth=1, kernel_size=3)
+    assert all(b.dw_impl == "conv" for b in k3.modules() if hasattr(b, "dw_impl"))
     assert torch.allclose(a, b, atol=1e-3), float((a - b).abs().max())
 
 

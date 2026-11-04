@@ -234,8 +234,9 @@ class ScriptArguments:
     cnx_kernel_size: int = 7
     cnx_mlp_ratio: int = 4
     cnx_grn: bool = True               # False = ConvNeXt V1-style block
-    cnx_channels_last: bool = True     # depthwise conv in channels-last layout (cuDNN); same maths
-    cnx_dw_impl: str = "conv"          # depthwise 7^3 conv: "conv" (nn.Conv3d) or "fft" (same maths, cuFFT)
+    cnx_dw_impl: str = "auto"          # depthwise conv: "fft" (same maths, cuFFT; 7.6x faster at 7^3 on the
+                                       # A100), "conv" (nn.Conv3d), "auto" = fft for kernels >= 5
+    cnx_channels_last: bool = False    # Conv3d path only: channels-last -> cuDNN (slower with cuDNN 8.9.2)
     cudnn_benchmark: bool = False      # torch.backends.cudnn.benchmark (fixed input sizes -> faster kernels)
     log_train_cost: bool = True        # per-epoch seconds and peak GPU memory -> train_cost.jsonl
 
