@@ -100,7 +100,7 @@ def bench_conv(batch, rows):
             torch.cuda.empty_cache()
 
 
-def bench_step(arm_letters, batch, size, unroll, repeat, rows):
+def bench_step(arm_letters, batch, size, unroll, repeat, rows, only=None):
     print(f"\n== Training-like generator step: {unroll}-step unroll, batch {batch}, {size}^3, "
           f"bf16, checkpointing ==")
     print(f"{'arm':>22} {'cudnn.bench':>11} {'ms':>9} {'GB':>6}")
@@ -108,9 +108,12 @@ def bench_step(arm_letters, batch, size, unroll, repeat, rows):
     for a in arm_letters:
         if a == "C":
             variants += [("C", "cl", "C channels-last"), ("C", "fft", "C FFT depthwise"),
-                         ("C", "contig", "C contiguous (as run)")]
+                         ("C", "contig", "C contiguous (as run)"),
+                         ("C", "skip", "C, depthwise removed")]   # timing floor: what no kernel can beat
         else:
             variants.append((a, None, ARMS[ARM_KEYS[a]]["label"]))
+    if only:
+        variants = [v for v in variants if any(v[2].startswith(o) for o in only)]
     for letter, cl, label in variants:
         kw = arm_kwargs(ARM_KEYS[letter], use_checkpoint=True)
         bb = kw.pop("backbone")
@@ -120,6 +123,8 @@ def bench_step(arm_letters, batch, size, unroll, repeat, rows):
                 if hasattr(m, "channels_last"):
                     m.channels_last = (cl == "cl")
                     m.dw_impl = "fft" if cl == "fft" else "conv"
+                    if cl == "skip":           # timing only: the block's depthwise conv costs nothing
+                        m.dwconv = torch.nn.Identity()
         with torch.no_grad():   # untrained heads are zero: give the net a real output
             for p in model.parameters():
                 p.add_(torch.randn_like(p) * 0.02)
@@ -155,6 +160,8 @@ def bench_step(arm_letters, batch, size, unroll, repeat, rows):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--arms", nargs="+", default=["A", "C"], choices=["A", "B", "C"])
+    ap.add_argument("--only", nargs="+", default=None,
+                    help="step variants to run, by label prefix, e.g. --only 'C FFT' 'C, depthwise'")
     ap.add_argument("--batch", type=int, default=6)
     ap.add_argument("--size", type=int, default=64)
     ap.add_argument("--unroll", type=int, default=8)
@@ -171,7 +178,7 @@ def main(argv=None):
     if not a.skip_conv:
         bench_conv(a.batch, rows)
     if not a.skip_step:
-        bench_step(a.arms, a.batch, a.size, a.unroll, a.repeat, rows)
+        bench_step(a.arms, a.batch, a.size, a.unroll, a.repeat, rows, only=a.only)
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(rows, indent=1))
