@@ -169,6 +169,31 @@ def build_unet_local(input_shape, num_channels: int = 48, num_res_blocks: int = 
 # =====================================================================
 # C. ConvNeXt V2 U-Net
 # =====================================================================
+def fft_depthwise_conv3d(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    """Depthwise 3D convolution (zero padding, 'same' output, odd kernel) computed by FFT.
+
+    Exactly the operation of nn.Conv3d(C, C, K, padding=K // 2, groups=C), up to
+    float32 rounding: per channel, y = irfft(rfft(x) * conj(rfft(w))) is the circular
+    cross-correlation, and with the FFT size L >= S + K // 2 per axis the wrap-around
+    only reads zero padding once the result is rolled by K // 2. Everything is
+    standard cuFFT and elementwise work, so autograd supplies the backward pass and
+    no custom kernel is needed. Runs in float32 (cuFFT half precision only covers
+    powers of two). weight: (C, 1, K, K, K), same parameter as the Conv3d it replaces.
+    """
+    C, k = weight.shape[0], weight.shape[-1]
+    p = k // 2
+    spatial = x.shape[-3:]
+    L = [((s + p + 7) // 8) * 8 for s in spatial]
+    dims = (-3, -2, -1)
+    xf = torch.fft.rfftn(x.float(), s=L, dim=dims)
+    wf = torch.fft.rfftn(weight.float().view(1, C, k, k, k), s=L, dim=dims)
+    y = torch.fft.irfftn(xf * wf.conj(), s=L, dim=dims)
+    y = torch.roll(y, shifts=(p, p, p), dims=dims)[..., :spatial[0], :spatial[1], :spatial[2]]
+    if bias is not None:
+        y = y + bias.float().view(1, C, 1, 1, 1)
+    return y.to(x.dtype)
+
+
 class GRN3d(nn.Module):
     """Global Response Normalization (ConvNeXt V2) for channels-last 3D tensors (N, D, H, W, C)."""
 
@@ -179,10 +204,11 @@ class GRN3d(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        gx = torch.linalg.vector_norm(xf, ord=2, dim=(1, 2, 3), keepdim=True)
-        nx = gx / (gx.mean(dim=-1, keepdim=True) + self.eps)
-        return (self.gamma * (xf * nx) + self.beta + xf).type(x.dtype)
+        # The norm is accumulated in float32 without materialising a float32 copy of
+        # the 4x-wide hidden tensor; the rest runs in the input's dtype (bf16 under AMP).
+        gx = torch.linalg.vector_norm(x, ord=2, dim=(1, 2, 3), keepdim=True, dtype=torch.float32)
+        nx = (gx / (gx.mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype)
+        return self.gamma.to(x.dtype) * (x * nx) + self.beta.to(x.dtype) + x
 
 
 class ConvNeXtV2Block3d(nn.Module):
@@ -193,8 +219,20 @@ class ConvNeXtV2Block3d(nn.Module):
     """
 
     def __init__(self, dim: int, emb_dim: int, kernel_size: int = 7, mlp_ratio: int = 4,
-                 grn: bool = True, padding_mode: str = "zeros", use_checkpoint: bool = False):
+                 grn: bool = True, padding_mode: str = "zeros", use_checkpoint: bool = False,
+                 channels_last: bool = True, dw_impl: str = "conv"):
         super().__init__()
+        if dw_impl not in ("conv", "fft"):
+            raise ValueError(f"dw_impl must be 'conv' or 'fft', got {dw_impl!r}")
+        if dw_impl == "fft" and padding_mode != "zeros":
+            raise ValueError("dw_impl='fft' supports zero padding only")
+        # "conv": nn.Conv3d (cuDNN with channels-last); "fft": the same convolution by
+        # FFT (fft_depthwise_conv3d), same weights, so it can be switched at any time.
+        self.dw_impl = dw_impl
+        # PyTorch routes depthwise convolutions on 5-D (3D) tensors to cuDNN only in the
+        # channels-last memory format; contiguous 5-D input falls back to a much slower
+        # kernel. Same weights and maths either way; only the memory layout changes.
+        self.channels_last = channels_last
         hidden = int(mlp_ratio * dim)
         self.dwconv = nn.Conv3d(dim, dim, kernel_size, padding=kernel_size // 2, groups=dim,
                                 padding_mode=padding_mode)
@@ -211,7 +249,11 @@ class ConvNeXtV2Block3d(nn.Module):
         self.use_checkpoint = use_checkpoint
 
     def _forward(self, x: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
-        h = self.dwconv(x).permute(0, 2, 3, 4, 1)           # (N, D, H, W, C)
+        if self.dw_impl == "fft":
+            h = fft_depthwise_conv3d(x, self.dwconv.weight, self.dwconv.bias).permute(0, 2, 3, 4, 1)
+        else:
+            xin = x.contiguous(memory_format=torch.channels_last_3d) if self.channels_last else x
+            h = self.dwconv(xin).permute(0, 2, 3, 4, 1)     # (N, D, H, W, C); a free view when channels-last
         h = self.norm(h)
         scale, shift = self.emb(emb).chunk(2, dim=-1)
         h = h * (1 + scale[:, None, None, None, :]) + shift[:, None, None, None, :]
@@ -239,7 +281,8 @@ class ConvNeXtV2UNet3d(nn.Module):
     def __init__(self, input_shape, width: int = 48, channel_mult=(1, 2, 4, 8),
                  depths=(3, 3, 9, 3), mid_depth: int = 2, dec_depths=None,
                  kernel_size: int = 7, mlp_ratio: int = 4, grn: bool = True,
-                 padding_mode: str = "zeros", use_checkpoint: bool = False):
+                 padding_mode: str = "zeros", use_checkpoint: bool = False, channels_last: bool = True,
+                 dw_impl: str = "conv"):
         super().__init__()
         in_ch = int(input_shape[0])
         dims = [int(width * m) for m in channel_mult]
@@ -252,7 +295,8 @@ class ConvNeXtV2UNet3d(nn.Module):
         emb_dim = 4 * self.width
 
         def block(d):
-            return ConvNeXtV2Block3d(d, emb_dim, kernel_size, mlp_ratio, grn, padding_mode, use_checkpoint)
+            return ConvNeXtV2Block3d(d, emb_dim, kernel_size, mlp_ratio, grn, padding_mode, use_checkpoint,
+                                     channels_last, dw_impl)
 
         self.time_embed = nn.Sequential(nn.Linear(self.width, emb_dim), nn.SiLU(), nn.Linear(emb_dim, emb_dim))
         self.stem = nn.Conv3d(in_ch, dims[0], 3, padding=1, padding_mode=padding_mode)
@@ -306,11 +350,12 @@ class ConvNeXtV2UNet3d(nn.Module):
 def build_convnext_v2(input_shape, use_checkpoint: bool = False, width: int = 48,
                       channel_mult=(1, 2, 4, 8), depths=(3, 3, 9, 3), mid_depth: int = 2,
                       dec_depths=None, kernel_size: int = 7, mlp_ratio: int = 4, grn: bool = True,
-                      padding_mode: str = "zeros", **_unused) -> nn.Module:
+                      padding_mode: str = "zeros", channels_last: bool = True, dw_impl: str = "conv",
+                      **_unused) -> nn.Module:
     return ConvNeXtV2UNet3d(input_shape, width=width, channel_mult=channel_mult, depths=depths,
                             mid_depth=mid_depth, dec_depths=dec_depths, kernel_size=kernel_size,
                             mlp_ratio=mlp_ratio, grn=grn, padding_mode=padding_mode,
-                            use_checkpoint=use_checkpoint)
+                            use_checkpoint=use_checkpoint, channels_last=channels_last, dw_impl=dw_impl)
 
 
 # =====================================================================
@@ -373,6 +418,8 @@ def backbone_config_from_args(args, use_checkpoint: bool | None = None) -> dict[
         cfg["kernel_size"] = int(_get(args, "cnx_kernel_size", 7))
         cfg["mlp_ratio"] = int(_get(args, "cnx_mlp_ratio", 4))
         cfg["grn"] = bool(_get(args, "cnx_grn", True))
+        cfg["channels_last"] = bool(_get(args, "cnx_channels_last", True))
+        cfg["dw_impl"] = str(_get(args, "cnx_dw_impl", "conv"))
         cfg["padding_mode"] = str(_get(args, "bb_padding_mode", "zeros"))
     return cfg
 
@@ -446,7 +493,7 @@ def _sidecar_to_args(cfg: dict) -> dict:
          "norm": "bb_norm", "bottleneck_attn": "bb_bottleneck_attn", "padding_mode": "bb_padding_mode",
          "width": "cnx_width", "channel_mult": "cnx_channel_mult", "depths": "cnx_depths",
          "dec_depths": "cnx_dec_depths", "mid_depth": "cnx_mid_depth", "kernel_size": "cnx_kernel_size",
-         "mlp_ratio": "cnx_mlp_ratio", "grn": "cnx_grn", "sigma_dc": "sigma_dc"}
+         "mlp_ratio": "cnx_mlp_ratio", "grn": "cnx_grn", "channels_last": "cnx_channels_last", "dw_impl": "cnx_dw_impl", "sigma_dc": "sigma_dc"}
     for k, v in cfg.items():
         if k in m:
             a[m[k]] = v
