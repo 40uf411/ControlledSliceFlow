@@ -63,6 +63,7 @@ blocks.
 | `backbone_study/gx_load_model.py` | Drop-in `load_model` for `generate_experiments.py`, so that `generate_baseline.py` samples any arm. |
 | `backbone_study/forward.py` | `--forward` adapter and factories for the toolkit's `cost_benchmark.py`. |
 | `backbone_study/erf.py` | Effective receptive field per network call, plus the noise-swap reach of the full sampler. |
+| `backbone_study/bench_speed.py` | GPU speed check: which kernel the depthwise 3D convolution gets and its time (kernel 7/5/3, contiguous vs channels-last), and one training-like generator step per arm. Run it before a long training run. |
 | `backbone_study/compare.py` | Side-by-side table and figures: cost, training cost, receptive field, quality. |
 | `backbone_study/test_backbones.py` | CPU checks: A's keys match E100, every arm runs forward and backward at several sizes, B builds at any width, checkpoints round-trip, parameter budget is within ±10%. |
 | `flow_matching/training_utils.py`, `backbone_study/test_training_utils.py` | The anchor (projection and legacy), within-mode reassignment, reflow time sampling, LR length; and their CPU checks. |

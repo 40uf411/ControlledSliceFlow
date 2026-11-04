@@ -56,7 +56,8 @@ ARMS: dict[str, dict] = {
         "label": "C ConvNeXt V2 U-Net",
         "train_args": {"backbone": "convnext_v2", "cnx_width": 48, "cnx_channel_mult": "1,2,4,8",
                        "cnx_depths": "3,3,9,3", "cnx_dec_depths": "", "cnx_mid_depth": 2,
-                       "cnx_kernel_size": 7, "cnx_mlp_ratio": 4, "cnx_grn": True, "bb_padding_mode": "zeros"},
+                       "cnx_kernel_size": 7, "cnx_mlp_ratio": 4, "cnx_grn": True, "cnx_channels_last": True,
+                       "bb_padding_mode": "zeros"},
         "note": "7^3 depthwise, per-voxel LayerNorm + time scale/shift, 4x MLP with GRN (as published)",
     },
 }

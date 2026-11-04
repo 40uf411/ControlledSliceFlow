@@ -179,10 +179,11 @@ class GRN3d(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
-        gx = torch.linalg.vector_norm(xf, ord=2, dim=(1, 2, 3), keepdim=True)
-        nx = gx / (gx.mean(dim=-1, keepdim=True) + self.eps)
-        return (self.gamma * (xf * nx) + self.beta + xf).type(x.dtype)
+        # The norm is accumulated in float32 without materialising a float32 copy of
+        # the 4x-wide hidden tensor; the rest runs in the input's dtype (bf16 under AMP).
+        gx = torch.linalg.vector_norm(x, ord=2, dim=(1, 2, 3), keepdim=True, dtype=torch.float32)
+        nx = (gx / (gx.mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype)
+        return self.gamma.to(x.dtype) * (x * nx) + self.beta.to(x.dtype) + x
 
 
 class ConvNeXtV2Block3d(nn.Module):
@@ -193,8 +194,13 @@ class ConvNeXtV2Block3d(nn.Module):
     """
 
     def __init__(self, dim: int, emb_dim: int, kernel_size: int = 7, mlp_ratio: int = 4,
-                 grn: bool = True, padding_mode: str = "zeros", use_checkpoint: bool = False):
+                 grn: bool = True, padding_mode: str = "zeros", use_checkpoint: bool = False,
+                 channels_last: bool = True):
         super().__init__()
+        # PyTorch routes depthwise convolutions on 5-D (3D) tensors to cuDNN only in the
+        # channels-last memory format; contiguous 5-D input falls back to a much slower
+        # kernel. Same weights and maths either way; only the memory layout changes.
+        self.channels_last = channels_last
         hidden = int(mlp_ratio * dim)
         self.dwconv = nn.Conv3d(dim, dim, kernel_size, padding=kernel_size // 2, groups=dim,
                                 padding_mode=padding_mode)
@@ -211,7 +217,8 @@ class ConvNeXtV2Block3d(nn.Module):
         self.use_checkpoint = use_checkpoint
 
     def _forward(self, x: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
-        h = self.dwconv(x).permute(0, 2, 3, 4, 1)           # (N, D, H, W, C)
+        xin = x.contiguous(memory_format=torch.channels_last_3d) if self.channels_last else x
+        h = self.dwconv(xin).permute(0, 2, 3, 4, 1)         # (N, D, H, W, C); a free view when channels-last
         h = self.norm(h)
         scale, shift = self.emb(emb).chunk(2, dim=-1)
         h = h * (1 + scale[:, None, None, None, :]) + shift[:, None, None, None, :]
@@ -239,7 +246,7 @@ class ConvNeXtV2UNet3d(nn.Module):
     def __init__(self, input_shape, width: int = 48, channel_mult=(1, 2, 4, 8),
                  depths=(3, 3, 9, 3), mid_depth: int = 2, dec_depths=None,
                  kernel_size: int = 7, mlp_ratio: int = 4, grn: bool = True,
-                 padding_mode: str = "zeros", use_checkpoint: bool = False):
+                 padding_mode: str = "zeros", use_checkpoint: bool = False, channels_last: bool = True):
         super().__init__()
         in_ch = int(input_shape[0])
         dims = [int(width * m) for m in channel_mult]
@@ -252,7 +259,8 @@ class ConvNeXtV2UNet3d(nn.Module):
         emb_dim = 4 * self.width
 
         def block(d):
-            return ConvNeXtV2Block3d(d, emb_dim, kernel_size, mlp_ratio, grn, padding_mode, use_checkpoint)
+            return ConvNeXtV2Block3d(d, emb_dim, kernel_size, mlp_ratio, grn, padding_mode, use_checkpoint,
+                                     channels_last)
 
         self.time_embed = nn.Sequential(nn.Linear(self.width, emb_dim), nn.SiLU(), nn.Linear(emb_dim, emb_dim))
         self.stem = nn.Conv3d(in_ch, dims[0], 3, padding=1, padding_mode=padding_mode)
@@ -306,11 +314,11 @@ class ConvNeXtV2UNet3d(nn.Module):
 def build_convnext_v2(input_shape, use_checkpoint: bool = False, width: int = 48,
                       channel_mult=(1, 2, 4, 8), depths=(3, 3, 9, 3), mid_depth: int = 2,
                       dec_depths=None, kernel_size: int = 7, mlp_ratio: int = 4, grn: bool = True,
-                      padding_mode: str = "zeros", **_unused) -> nn.Module:
+                      padding_mode: str = "zeros", channels_last: bool = True, **_unused) -> nn.Module:
     return ConvNeXtV2UNet3d(input_shape, width=width, channel_mult=channel_mult, depths=depths,
                             mid_depth=mid_depth, dec_depths=dec_depths, kernel_size=kernel_size,
                             mlp_ratio=mlp_ratio, grn=grn, padding_mode=padding_mode,
-                            use_checkpoint=use_checkpoint)
+                            use_checkpoint=use_checkpoint, channels_last=channels_last)
 
 
 # =====================================================================
@@ -373,6 +381,7 @@ def backbone_config_from_args(args, use_checkpoint: bool | None = None) -> dict[
         cfg["kernel_size"] = int(_get(args, "cnx_kernel_size", 7))
         cfg["mlp_ratio"] = int(_get(args, "cnx_mlp_ratio", 4))
         cfg["grn"] = bool(_get(args, "cnx_grn", True))
+        cfg["channels_last"] = bool(_get(args, "cnx_channels_last", True))
         cfg["padding_mode"] = str(_get(args, "bb_padding_mode", "zeros"))
     return cfg
 
@@ -446,7 +455,7 @@ def _sidecar_to_args(cfg: dict) -> dict:
          "norm": "bb_norm", "bottleneck_attn": "bb_bottleneck_attn", "padding_mode": "bb_padding_mode",
          "width": "cnx_width", "channel_mult": "cnx_channel_mult", "depths": "cnx_depths",
          "dec_depths": "cnx_dec_depths", "mid_depth": "cnx_mid_depth", "kernel_size": "cnx_kernel_size",
-         "mlp_ratio": "cnx_mlp_ratio", "grn": "cnx_grn", "sigma_dc": "sigma_dc"}
+         "mlp_ratio": "cnx_mlp_ratio", "grn": "cnx_grn", "channels_last": "cnx_channels_last", "sigma_dc": "sigma_dc"}
     for k, v in cfg.items():
         if k in m:
             a[m[k]] = v

@@ -75,6 +75,30 @@ def test_unet_local_any_width():
             assert m(t=torch.zeros(1), x=torch.randn(1, 1, 16, 16, 16)).shape == (1, 1, 16, 16, 16)
 
 
+def test_convnext_channels_last_is_same_maths():
+    torch.manual_seed(2)
+    m = _randomise(build_flow((1, 32, 32, 32), "convnext_v2", depths=(1, 1, 1, 1), mid_depth=1))
+    x, t = torch.randn(2, 1, 16, 16, 16), torch.tensor([0.1, 0.7])
+    with torch.no_grad():
+        a = m(t=t, x=x)
+        for blk in m.modules():
+            if hasattr(blk, "channels_last"):
+                blk.channels_last = False
+        b = m(t=t, x=x)
+    assert torch.allclose(a, b, atol=1e-5), float((a - b).abs().max())
+
+
+def test_grn_matches_reference():
+    torch.manual_seed(3)
+    grn = GRN3d(8)
+    with torch.no_grad():
+        grn.gamma.normal_(); grn.beta.normal_()
+    x = torch.randn(2, 5, 6, 7, 8)
+    gx = torch.linalg.vector_norm(x, ord=2, dim=(1, 2, 3), keepdim=True)
+    ref = grn.gamma * (x * (gx / (gx.mean(dim=-1, keepdim=True) + 1e-6))) + grn.beta + x
+    assert torch.allclose(grn(x), ref, atol=1e-5)
+
+
 def test_channel_norm_is_layernorm_over_channels():
     x = torch.randn(2, 6, 3, 4, 5)
     cn = ChannelNorm(6, "layer", eps=1e-6)

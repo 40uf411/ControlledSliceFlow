@@ -234,6 +234,8 @@ class ScriptArguments:
     cnx_kernel_size: int = 7
     cnx_mlp_ratio: int = 4
     cnx_grn: bool = True               # False = ConvNeXt V1-style block
+    cnx_channels_last: bool = True     # depthwise conv in channels-last layout (cuDNN); same maths
+    cudnn_benchmark: bool = False      # torch.backends.cudnn.benchmark (fixed input sizes -> faster kernels)
     log_train_cost: bool = True        # per-epoch seconds and peak GPU memory -> train_cost.jsonl
 
     # AMP
@@ -2265,6 +2267,9 @@ def train(args: ScriptArguments):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     set_seed(args.seed)
     print(f"Using device: {device}")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = bool(args.cudnn_benchmark)
+        print(f"cuDNN {torch.backends.cudnn.version()}, benchmark={torch.backends.cudnn.benchmark}")
 
     # ---- Dataset ----
     dataset = get_image_dataset(
