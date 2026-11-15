@@ -65,6 +65,9 @@ direct depthwise kernel, 118 s through cuDNN (channels-last) and 17.0 s by FFT, 
 | `reflow.py`, `sample_3d.py`, `sample_conditioned.py`, `inpaint_guidance.py` | Build the model from the checkpoint's backbone. |
 | `backbone_study/train_command.py` | Prints the `train.py` command for an arm: the base run's saved settings, the study schedule, the arm's backbone. |
 | `backbone_study/gx_load_model.py` | Drop-in `load_model` for `generate_experiments.py`, so that `generate_baseline.py` samples any arm. |
+| `backbone_study/gx_backbone.py` | `--gx-module` for `generate_baseline.py`: `generate_experiments.py` with that `load_model`, no edit needed. |
+| `backbone_study/export_weights.py` | One epoch's trained and EMA weights + `backbone.json`, from `ckpt_epoch_XXXX.pth`. |
+| `backbone_study/sample_epoch.sh` | Model-card sets for every arm at one epoch, fast and quality sampler. |
 | `backbone_study/forward.py` | `--forward` adapter and factories for the toolkit's `cost_benchmark.py`. |
 | `backbone_study/erf.py` | Effective receptive field per network call, plus the noise-swap reach of the full sampler. |
 | `backbone_study/bench_speed.py` | GPU speed check: which kernel the depthwise 3D convolution gets and its time (kernel 7/5/3, contiguous vs channels-last), and one training-like generator step per arm. Run it before a long training run. |
@@ -120,14 +123,16 @@ At the end of the run, `ckpt.pth` holds the trained weights at epoch 100 and
 weights (`ckpt.pth`).** That is the model the last reflow block trained, and the same
 choice as the old E100 (`reflow_final.pth`, also trained weights).
 
-The EMA lags far behind a reflow block. With the default buffer (256) and batch (6), a
-reflow epoch is 42 steps, so a 10-epoch block is 420 steps. At EMA decay 0.999, the EMA
-at the end of the block still carries 0.999^420 ≈ 0.66 of its weight from before the
-block.
+The EMA is exported too (`ckpt_ema.pth`). During reflow blocks it decays at 0.99
+(`reflow_ema_decay`), so it follows the block closely (about 170 steps per reflow epoch);
+the trained weights stay the comparison, for continuity with the old E100.
 
-Copy the final weights so a later resume cannot overwrite them:
-`<out>/cfm/p3D/ckpt.pth` and `backbone.json` into `<out>/e100/` (the loaders find
-`backbone.json` next to the weights).
+Export the weights of a given epoch from its full checkpoint, so a later resume cannot
+overwrite them (writes `ckpt.pth`, `ckpt_ema.pth`, `backbone.json`, `export.json`):
+
+```bash
+python backbone_study/export_weights.py --ckpt <out>/cfm/p3D/ckpt_epoch_0100.pth --dest <out>/cfm/p3D/export_e100
+```
 
 ### Reproducing the old E100 (not part of the study)
 
@@ -153,6 +158,24 @@ python scripts/baseline_card.py --reports $CSF_OUT/reports/convnext_v2_s100/base
 This gives every arm the same model card, inpainting, tiling, large-volume and C(r) sets.
 Model tags end in `_s100` (100 epochs straight), so they never collide with the old
 `unet_base_e100` folders.
+
+### Model-card sets only, every arm, two samplers
+
+`sample_epoch.sh` exports one epoch of each arm and runs the model track of
+`generate_baseline.py` (150 × 64³, same noise and c per volume index in every set) with
+midpoint-4 (8 network calls) and midpoint-64 (128 calls). It loads the helpers through
+`backbone_study.gx_backbone`, so `generate_experiments.py` needs no edit. Run from the
+repo root, with `generate_baseline.py` and `generate_experiments.py` next to `train.py`:
+
+```bash
+export CSF_OUT=/path/to/csf_out
+bash backbone_study/sample_epoch.sh                       # epoch 60, all arms
+RUN_C=outputs_bb/convnext_v2_fft/cfm/p3D bash backbone_study/sample_epoch.sh
+EPOCH=100 WEIGHTS=ckpt_ema.pth bash backbone_study/sample_epoch.sh
+```
+
+Sets land in `$CSF_OUT/<material>/<arm>_e60_<mid4|mid64>/baseline/bl_uncond64/`, which is
+where the BL stage of `run_pipelines.ps1 -Model <tag>` reads them.
 
 ## 3. Cost (no training needed)
 
