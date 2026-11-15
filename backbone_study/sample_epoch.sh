@@ -31,9 +31,11 @@ RUN_unet_base=${RUN_A:-outputs_bb/unet_base/cfm/p3D}           # folders holding
 RUN_unet_local=${RUN_B:-outputs_bb/unet_local/cfm/p3D}
 RUN_convnext_v2=${RUN_C:-outputs_bb/convnext_v2/cfm/p3D}
 
-for f in train.py generate_baseline.py generate_experiments.py; do
-  [[ -f $f ]] || { echo "missing ./$f: run from the repo root, with the generation/ scripts copied next to train.py"; exit 1; }
+for f in train.py generate_baseline.py; do
+  [[ -f $f ]] || { echo "missing ./$f: run from the repo root, with generate_baseline.py next to train.py"; exit 1; }
 done
+ls generate_experiments.py generate_experiments_base.py generation/generate_experiments.py >/dev/null 2>&1 || \
+  [[ -n ${GX_BASE_MODULE:-} ]] || { echo "missing generate_experiments.py: copy it next to generate_baseline.py"; exit 1; }
 E4=$(printf "%04d" "$EPOCH")
 SFX=""; [[ $WEIGHTS == ckpt_ema.pth ]] && SFX="_ema"
 
