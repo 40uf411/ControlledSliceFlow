@@ -68,6 +68,7 @@ direct depthwise kernel, 118 s through cuDNN (channels-last) and 17.0 s by FFT, 
 | `backbone_study/gx_backbone.py` | `--gx-module` for `generate_baseline.py`: `generate_experiments.py` with that `load_model`, no edit needed. |
 | `backbone_study/export_weights.py` | One epoch's trained and EMA weights + `backbone.json`, from `ckpt_epoch_XXXX.pth`. |
 | `backbone_study/sample_epoch.sh` | Model-card sets for every arm at one epoch, fast and quality sampler. |
+| `backbone_study/analyze_epoch.sh` | BLM + BLF + BLC on those sets (no permeability) and a side-by-side card. |
 | `backbone_study/forward.py` | `--forward` adapter and factories for the toolkit's `cost_benchmark.py`. |
 | `backbone_study/erf.py` | Effective receptive field per network call, plus the noise-swap reach of the full sampler. |
 | `backbone_study/bench_speed.py` | GPU speed check: which kernel the depthwise 3D convolution gets and its time (kernel 7/5/3, contiguous vs channels-last), and one training-like generator step per arm. Run it before a long training run. |
@@ -176,6 +177,14 @@ EPOCH=100 WEIGHTS=ckpt_ema.pth bash backbone_study/sample_epoch.sh
 
 Sets land in `$CSF_OUT/<material>/<arm>_e60_<mid4|mid64>/baseline/bl_uncond64/`, which is
 where the BL stage of `run_pipelines.ps1 -Model <tag>` reads them.
+
+Analysis of those sets without permeability (stages BLM, BLF, BLC, then one card with every
+tag side by side), from the analysis_toolkit folder:
+
+```bash
+export CSF_OUT=... CSF_GT64=... CSF_PAPER=...     # CSF_PAPER optional
+bash <repo>/backbone_study/analyze_epoch.sh
+```
 
 ## 3. Cost (no training needed)
 
