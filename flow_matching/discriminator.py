@@ -180,6 +180,7 @@ class ConditionalDiscriminator2D(nn.Module):
         dropout: float = 0.0,
         max_period: int = 10000,
         use_sn_D: bool = False,
+        use_join_channel: bool = False,
     ):
         super().__init__()
 
@@ -191,6 +192,7 @@ class ConditionalDiscriminator2D(nn.Module):
         self.plane_embedding_dim = plane_embedding_dim
         self.cond_hidden_dim = cond_hidden_dim
         self.num_planes = num_planes
+        self.use_join_channel = bool(use_join_channel)
 
         # Conditioning modules
         self.time_embed = TimestepEmbedding(
@@ -243,6 +245,17 @@ class ConditionalDiscriminator2D(nn.Module):
         if use_sn_D:
             self.apply(self._apply_spectral_norm)
 
+        # Reserve (off by default): zero-initialised join-marking channel added after SN
+        # so base 1-channel discriminator checkpoints load cleanly with only join_conv missing.
+        if self.use_join_channel:
+            self.join_conv = nn.Conv2d(1, channels[0], kernel_size=3, stride=1, padding=1, bias=False)
+            nn.init.zeros_(self.join_conv.weight)
+
+    def join_parameter_names(self) -> set[str]:
+        if not self.use_join_channel:
+            return set()
+        return {k for k in self.state_dict().keys() if k.startswith("join_conv.")}
+
     def make_condition(
         self,
         timesteps: torch.Tensor,
@@ -260,6 +273,7 @@ class ConditionalDiscriminator2D(nn.Module):
         timesteps: torch.Tensor,
         plane_ids: torch.Tensor,
         return_layers: bool = False,
+        join_mask: torch.Tensor | None = None,
     ) -> DiscriminatorOutput:
         """
         Args:
@@ -282,6 +296,8 @@ class ConditionalDiscriminator2D(nn.Module):
         cond = self.make_condition(timesteps, plane_ids)
 
         h = self.input_conv(x)
+        if self.use_join_channel and join_mask is not None:
+            h = h + self.join_conv(join_mask.to(dtype=h.dtype))
         h = F.leaky_relu(h, negative_slope=0.2, inplace=True)
 
         if return_layers:
@@ -313,8 +329,9 @@ class ConditionalDiscriminator2D(nn.Module):
         x: torch.Tensor,
         timesteps: torch.Tensor,
         plane_ids: torch.Tensor,
+        join_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.forward_features(x, timesteps, plane_ids).score
+        return self.forward_features(x, timesteps, plane_ids, join_mask=join_mask).score
 
 
 # ---------------------------------------------------------------------
