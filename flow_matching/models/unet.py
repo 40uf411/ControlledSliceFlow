@@ -1,5 +1,7 @@
 """From https://raw.githubusercontent.com/openai/guided-diffusion/main/guided_diffusion/unet.py."""
 
+from __future__ import annotations
+
 import math
 from abc import abstractmethod
 
@@ -10,6 +12,7 @@ import torch.nn.functional as F
 
 from .fp16_util import convert_module_to_f16, convert_module_to_f32
 from .nn import (
+    GroupNorm32,
     avg_pool_nd,
     checkpoint,
     conv_nd,
@@ -157,6 +160,8 @@ class ResBlock(TimestepBlock):
         self.out_channels = out_channels or channels
         self.use_conv = use_conv
         self.use_checkpoint = use_checkpoint
+        self.use_nonreentrant_ckpt = False
+        self.eager_skip = False
         self.use_scale_shift_norm = use_scale_shift_norm
 
         self.in_layers = nn.Sequential(
@@ -204,7 +209,13 @@ class ResBlock(TimestepBlock):
         :param emb: an [N x emb_channels] Tensor of timestep embeddings.
         :return: an [N x C x ...] Tensor of outputs.
         """
-        return checkpoint(self._forward, (x, emb), self.parameters(), self.use_checkpoint)
+        return checkpoint(
+            self._forward,
+            (x, emb),
+            self.parameters(),
+            self.use_checkpoint,
+            use_nonreentrant=self.use_nonreentrant_ckpt,
+        )
 
     def _forward(self, x, emb):
         if self.updown:
@@ -215,6 +226,9 @@ class ResBlock(TimestepBlock):
             h = in_conv(h)
         else:
             h = self.in_layers(x)
+        if self.eager_skip:
+            skip = self.skip_connection(x)
+            del x
         emb_out = self.emb_layers(emb).type(h.dtype)
         while len(emb_out.shape) < len(h.shape):
             emb_out = emb_out[..., None]
@@ -226,6 +240,8 @@ class ResBlock(TimestepBlock):
         else:
             h = h + emb_out
             h = self.out_layers(h)
+        if self.eager_skip:
+            return skip + h
         return self.skip_connection(x) + h
 
 
@@ -254,6 +270,8 @@ class AttentionBlock(nn.Module):
             ), f"q,k,v channels {channels} is not divisible by num_head_channels {num_head_channels}"
             self.num_heads = channels // num_head_channels
         self.use_checkpoint = use_checkpoint
+        self.use_nonreentrant_ckpt = False
+        self.window_size = 0
         self.norm = normalization(channels)
         self.qkv = conv_nd(1, channels, channels * 3, 1)
         if use_new_attention_order:
@@ -266,15 +284,46 @@ class AttentionBlock(nn.Module):
         self.proj_out = zero_module(conv_nd(1, channels, channels, 1))
 
     def forward(self, x):
-        return checkpoint(self._forward, (x,), self.parameters(), self.use_checkpoint)
+        return checkpoint(
+            self._forward,
+            (x,),
+            self.parameters(),
+            self.use_checkpoint,
+            use_nonreentrant=self.use_nonreentrant_ckpt,
+        )
 
     def _forward(self, x):
         b, c, *spatial = x.shape
-        x = x.reshape(b, c, -1)
-        qkv = self.qkv(self.norm(x))
-        h = self.attention(qkv)
+        x_flat = x.reshape(b, c, -1)
+        qkv = self.qkv(self.norm(x_flat))
+        w = int(self.window_size)
+        if (
+            w > 0
+            and len(spatial) == 3
+            and tuple(spatial) != (w, w, w)
+            and all(s >= w and s % w == 0 for s in spatial)
+        ):
+            D, H, W = spatial
+            nd, nh, nw = D // w, H // w, W // w
+            # Partition into non-overlapping w^3 windows; identical to global attention
+            # at 64^3 (bottleneck 8^3 = single window) and O(V * w^3) at 128^3 / 256^3.
+            qkv_w = (
+                qkv.reshape(b, 3 * c, nd, w, nh, w, nw, w)
+                .permute(0, 2, 4, 6, 1, 3, 5, 7)
+                .contiguous()
+                .reshape(b * nd * nh * nw, 3 * c, w * w * w)
+            )
+            h_w = self.attention(qkv_w)
+            h = (
+                h_w.reshape(b, nd, nh, nw, c, w, w, w)
+                .permute(0, 4, 1, 5, 2, 6, 3, 7)
+                .contiguous()
+                .reshape(b, c, D * H * W)
+            )
+        else:
+            h = self.attention(qkv)
         h = self.proj_out(h)
-        return (x + h).reshape(b, c, *spatial)
+        return (x_flat + h).reshape(b, c, *spatial)
 
 
 def count_flops_attn(model, _x, y):
@@ -299,12 +348,15 @@ def count_flops_attn(model, _x, y):
 class QKVAttentionLegacy(nn.Module):
     """A module which performs QKV attention.
 
-    Matches legacy QKVAttention + input/output heads shaping
+    Matches legacy QKVAttention + input/output heads shaping.
+    Set ``use_sdpa=True`` (via ``set_sdpa_attention`` / ``configure_unet_fast``)
+    for O(T) memory attention via ``F.scaled_dot_product_attention``.
     """
 
-    def __init__(self, n_heads):
+    def __init__(self, n_heads, use_sdpa: bool = False):
         super().__init__()
         self.n_heads = n_heads
+        self.use_sdpa = bool(use_sdpa)
 
     def forward(self, qkv):
         """Apply QKV attention.
@@ -315,6 +367,13 @@ class QKVAttentionLegacy(nn.Module):
         bs, width, length = qkv.shape
         assert width % (3 * self.n_heads) == 0
         ch = width // (3 * self.n_heads)
+        if self.use_sdpa:
+            q, k, v = qkv.reshape(bs, self.n_heads, ch * 3, length).split(ch, dim=2)
+            q = q.transpose(-1, -2).contiguous()
+            k = k.transpose(-1, -2).contiguous()
+            v = v.transpose(-1, -2).contiguous()
+            a = F.scaled_dot_product_attention(q, k, v)
+            return a.transpose(-1, -2).reshape(bs, -1, length)
         q, k, v = qkv.reshape(bs * self.n_heads, ch * 3, length).split(ch, dim=1)
         scale = 1 / math.sqrt(math.sqrt(ch))
         weight = th.einsum("bct,bcs->bts", q * scale, k * scale)  # More stable with f16 than dividing afterwards
@@ -330,9 +389,10 @@ class QKVAttentionLegacy(nn.Module):
 class QKVAttention(nn.Module):
     """A module which performs QKV attention and splits in a different order."""
 
-    def __init__(self, n_heads):
+    def __init__(self, n_heads, use_sdpa: bool = False):
         super().__init__()
         self.n_heads = n_heads
+        self.use_sdpa = bool(use_sdpa)
 
     def forward(self, qkv):
         """Apply QKV attention.
@@ -343,6 +403,13 @@ class QKVAttention(nn.Module):
         bs, width, length = qkv.shape
         assert width % (3 * self.n_heads) == 0
         ch = width // (3 * self.n_heads)
+        if self.use_sdpa:
+            q, k, v = qkv.chunk(3, dim=1)
+            q = q.reshape(bs, self.n_heads, ch, length).transpose(-1, -2).contiguous()
+            k = k.reshape(bs, self.n_heads, ch, length).transpose(-1, -2).contiguous()
+            v = v.reshape(bs, self.n_heads, ch, length).transpose(-1, -2).contiguous()
+            a = F.scaled_dot_product_attention(q, k, v)
+            return a.transpose(-1, -2).reshape(bs, -1, length)
         q, k, v = qkv.chunk(3, dim=1)
         scale = 1 / math.sqrt(math.sqrt(ch))
         weight = th.einsum(
@@ -357,6 +424,118 @@ class QKVAttention(nn.Module):
     @staticmethod
     def count_flops(model, _x, y):
         return count_flops_attn(model, _x, y)
+
+
+def set_sdpa_attention(model: nn.Module, enabled: bool = True) -> int:
+    """Toggle SDPA on every QKVAttention / QKVAttentionLegacy in ``model``."""
+    n = 0
+    for m in model.modules():
+        if isinstance(m, (QKVAttentionLegacy, QKVAttention)):
+            m.use_sdpa = bool(enabled)
+            n += 1
+    return n
+
+
+def set_bf16_groupnorm(model: nn.Module, enabled: bool = True) -> int:
+    """Toggle bf16 GroupNorm (autocast disabled inside call) on every GroupNorm32."""
+    n = 0
+    for m in model.modules():
+        if isinstance(m, GroupNorm32):
+            m.bf16_norm = bool(enabled)
+            n += 1
+    return n
+
+
+def set_inplace_silu(model: nn.Module, enabled: bool = True) -> int:
+    """Toggle in-place SiLU right after normalisation and eager skip projection in ResBlocks."""
+    n = 0
+    flag = bool(enabled)
+    for m in model.modules():
+        if isinstance(m, ResBlock):
+            m.eager_skip = flag
+            for seq in (m.in_layers, m.out_layers):
+                if len(seq) >= 2 and isinstance(seq[1], nn.SiLU):
+                    seq[1].inplace = flag
+                    n += 1
+        elif isinstance(m, UNetModel):
+            if hasattr(m, "out") and len(m.out) >= 2 and isinstance(m.out[1], nn.SiLU):
+                m.out[1].inplace = flag
+                n += 1
+    return n
+
+
+def set_nonreentrant_checkpoint(model: nn.Module, enabled: bool = True) -> int:
+    """Toggle non-reentrant torch.utils.checkpoint on every ResBlock / AttentionBlock."""
+    n = 0
+    flag = bool(enabled)
+    for m in model.modules():
+        if hasattr(m, "use_nonreentrant_ckpt"):
+            m.use_nonreentrant_ckpt = flag
+            n += 1
+    return n
+
+
+def set_window_attention(model: nn.Module, window_size: int = 8) -> int:
+    """Set 3D window size on every AttentionBlock (0 = global attention)."""
+    n = 0
+    w = int(window_size)
+    for m in model.modules():
+        if isinstance(m, AttentionBlock):
+            m.window_size = w
+            n += 1
+    return n
+
+
+def set_cast_after_out(model: nn.Module, enabled: bool = True) -> int:
+    """Toggle moving `.type(x.dtype)` after `self.out` on UNetModel."""
+    n = 0
+    flag = bool(enabled)
+    for m in model.modules():
+        if isinstance(m, UNetModel):
+            m.cast_after_out = flag
+            n += 1
+    return n
+
+
+def configure_unet_fast(
+    model: nn.Module,
+    *,
+    unet_fast: bool = False,
+    gn_bf16: bool = False,
+    sdpa: bool = False,
+    cast_after_out: bool = False,
+    inplace_silu: bool = False,
+    nonreentrant_ckpt: bool = False,
+    window_attn: int = 0,
+    compile_model: bool = False,
+) -> tuple[nn.Module, dict]:
+    """Apply U-Net memory and speed flags. All defaults are False/0 (exact legacy behaviour).
+
+    ``unet_fast=True`` enables items 1-6: bf16 GroupNorm, SDPA attention, cast after
+    ``self.out``, inplace SiLU + eager skip, non-reentrant checkpointing, and 8^3
+    windowed bottleneck attention (unless ``window_attn`` is explicitly set).
+    ``compile_model`` stays independent and off unless explicitly requested.
+    """
+    use_gn = bool(unet_fast or gn_bf16)
+    use_sdpa = bool(unet_fast or sdpa)
+    use_cast = bool(unet_fast or cast_after_out)
+    use_silu = bool(unet_fast or inplace_silu)
+    use_nr = bool(unet_fast or nonreentrant_ckpt)
+    win = int(window_attn) if int(window_attn) > 0 else (8 if unet_fast else 0)
+
+    info = {
+        "gn_bf16": set_bf16_groupnorm(model, use_gn) if use_gn else 0,
+        "sdpa": set_sdpa_attention(model, use_sdpa) if use_sdpa else 0,
+        "cast_after_out": set_cast_after_out(model, use_cast) if use_cast else 0,
+        "inplace_silu": set_inplace_silu(model, use_silu) if use_silu else 0,
+        "nonreentrant_ckpt": set_nonreentrant_checkpoint(model, use_nr) if use_nr else 0,
+        "window_attn": win if (set_window_attention(model, win) if win > 0 else 0) else 0,
+        "compiled": False,
+    }
+    if compile_model:
+        model = th.compile(model, mode="default")
+        info["compiled"] = True
+    return model, info
 
 
 class UNetModel(nn.Module):
@@ -431,6 +610,7 @@ class UNetModel(nn.Module):
         self.num_heads = num_heads
         self.num_head_channels = num_head_channels
         self.num_heads_upsample = num_heads_upsample
+        self.cast_after_out = False
 
         time_embed_dim = model_channels * 4
         self.time_embed = nn.Sequential(
@@ -621,6 +801,8 @@ class UNetModel(nn.Module):
         for module in self.output_blocks:
             h = th.cat([h, hs.pop()], dim=1)
             h = module(h, emb)
+        if self.cast_after_out:
+            return self.out(h).type(x.dtype)
         h = h.type(x.dtype)
         return self.out(h)
 
@@ -687,6 +869,7 @@ class EncoderUNetModel(nn.Module):
         self.num_heads = num_heads
         self.num_head_channels = num_head_channels
         self.num_heads_upsample = num_heads_upsample
+        self.cast_after_out = False
 
         time_embed_dim = model_channels * 4
         self.time_embed = nn.Sequential(

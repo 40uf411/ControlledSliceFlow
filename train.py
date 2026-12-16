@@ -77,7 +77,7 @@ from flow_matching.datasets.image_datasets_p3D_ad import (
 )
 from flow_matching.models import UNetModel
 from flow_matching.models.backbones import (
-    BACKBONES, build_flow_from_args, describe_global_ops, write_backbone_json,
+    BACKBONES, apply_unet_fast_from_args, build_flow_from_args, describe_global_ops, write_backbone_json,
 )
 from flow_matching.solver import ModelWrapper, ODESolver
 from flow_matching.training_utils import (
@@ -216,6 +216,16 @@ class ScriptArguments:
     unet_num_channels: int = 48      # (was 32)
     unet_num_res_blocks: int = 2     # (was 1)
     unet_use_checkpoint: bool = True # gradient checkpointing to fit memory
+
+    # ---- U-Net memory & speed optimisations (Part A; all default off = exact legacy) ----
+    unet_fast: bool = False               # master switch for items 1-6 below (not compile)
+    unet_gn_bf16: bool = False            # GroupNorm in bf16 (autocast off inside call)
+    unet_sdpa: bool = False               # F.scaled_dot_product_attention (no [T,T] matrix)
+    unet_cast_after_out: bool = False     # move .type(x.dtype) after self.out
+    unet_inplace_silu: bool = False       # inplace SiLU after norm + eager skip before out_layers
+    unet_nonreentrant_ckpt: bool = False  # torch.utils.checkpoint(..., use_reentrant=False)
+    unet_window_attn: int = 0             # >0: w^3 windowed bottleneck attention (8 = exact at 64^3)
+    unet_compile: bool = False            # optional torch.compile(mode="default")
 
     # ---- Backbone study (flow_matching/models/backbones.py) ----
     # unet_base: the U-Net above, unchanged (arm A). unet_local: A with per-voxel
@@ -423,9 +433,31 @@ def _load_checkpoint_maybe(
 # =====================================================================
 # EMA
 # =====================================================================
+def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Return the underlying module if wrapped by torch.compile."""
+    return getattr(model, "_orig_mod", model)
+
+
+def _normalize_cli_argv(argv: list[str]) -> list[str]:
+    """Allow both --foo-bar and --foo_bar with HfArgumentParser."""
+    out = []
+    for tok in argv:
+        if tok.startswith("--") and len(tok) > 2:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                out.append(k.replace("-", "_") + "=" + v)
+            else:
+                out.append(tok.replace("-", "_"))
+        else:
+            out.append(tok)
+    return out
+
+
 @torch.no_grad()
 def update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float):
-    for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+    src = _unwrap_model(model)
+    dst = _unwrap_model(ema_model)
+    for p_ema, p in zip(dst.parameters(), src.parameters()):
         p_ema.lerp_(p.data, 1.0 - decay)
 
 
@@ -2315,6 +2347,12 @@ def train(args: ScriptArguments):
     if args.backbone not in BACKBONES:
         raise ValueError(f"backbone={args.backbone!r}; choose from {BACKBONES}")
     flow = build_flow_from_args(args, input_shape, use_checkpoint=args.unet_use_checkpoint).to(device)
+    flow_fast_info = {}
+    if (args.unet_fast or args.unet_gn_bf16 or args.unet_sdpa or args.unet_cast_after_out
+            or args.unet_inplace_silu or args.unet_nonreentrant_ckpt
+            or args.unet_window_attn > 0 or args.unet_compile):
+        flow, flow_fast_info = apply_unet_fast_from_args(flow, args, allow_compile=False)
+        print(f"U-Net fast flags active: {flow_fast_info}")
     write_backbone_json(output_dir / "backbone.json", args, input_shape)
     n_flow_params = sum(p.numel() for p in flow.parameters())
     print(f"Backbone: {args.backbone}  ({n_flow_params / 1e6:.2f} M params)  "
@@ -2328,6 +2366,9 @@ def train(args: ScriptArguments):
     flow_ema = copy.deepcopy(flow)
     flow_ema.requires_grad_(False)
     flow_ema.eval()
+    if args.unet_compile:
+        flow = torch.compile(flow, mode="default")
+        print("Applied torch.compile(mode='default') to flow")
 
     disc = ConditionalDiscriminator2D(
         in_channels=input_shape[0], base_channels=args.disc_base_channels,
@@ -2503,7 +2544,7 @@ def train(args: ScriptArguments):
             print("Resume requested but no checkpoint found. Starting from scratch.")
         else:
             start_epoch, global_step = _load_checkpoint_maybe(
-                resume_path, flow, device, optimizer_G, disc, optimizer_D, flow_ema,
+                resume_path, _unwrap_model(flow), device, optimizer_G, disc, optimizer_D, flow_ema,
             )
             print(f"Resumed from {resume_path} | epoch={start_epoch}, step={global_step}")
             # The schedules step once per ADVERSARIAL step; global_step also counts reflow
@@ -2571,14 +2612,14 @@ def train(args: ScriptArguments):
             torch.save({
                 "epoch": epoch_num, "global_step": global_step,
                 "phase": phase,
-                "model_state_dict": flow.state_dict(),
+                "model_state_dict": _unwrap_model(flow).state_dict(),
                 "ema_state_dict": flow_ema.state_dict(),
                 "optimizer_G_state_dict": optimizer_G.state_dict(),
                 "optimizer_D_state_dict": optimizer_D.state_dict(),
                 "disc_state_dict": disc.state_dict(),
                 "args": vars(args), "input_shape": tuple(input_shape),
             }, ckpt_path)
-            torch.save(flow.state_dict(), output_dir / "ckpt.pth")
+            torch.save(_unwrap_model(flow).state_dict(), output_dir / "ckpt.pth")
             torch.save(flow_ema.state_dict(), output_dir / "ckpt_ema.pth")
             print(f"Checkpoint saved: {ckpt_path}  (phase={phase})")
 
@@ -2801,7 +2842,7 @@ def train(args: ScriptArguments):
         # weights are otherwise a step ahead of the teacher they regress onto.
         # (Only at the start of a block: a run resumed inside the block keeps its student.)
         if getattr(args, "reflow_init_from_ema", False) and start_local_epoch == 0:
-            flow.load_state_dict(flow_ema.state_dict())
+            _unwrap_model(flow).load_state_dict(flow_ema.state_dict())
         # Fresh optimizer + scaler for the reflow objective (do NOT reuse adv Adam state),
         # with a short linear warmup so the first Adam steps do not jolt the model.
         optimizer_R = torch.optim.AdamW(flow.parameters(), lr=args.reflow_lr, betas=(0.9, 0.99))
@@ -2904,7 +2945,7 @@ def train(args: ScriptArguments):
                 total_label=total_epochs, global_epoch_at_start=global_epoch,
             )
 
-    torch.save(flow.state_dict(), output_dir / "ckpt.pth")
+    torch.save(_unwrap_model(flow).state_dict(), output_dir / "ckpt.pth")
     torch.save(flow_ema.state_dict(), output_dir / "ckpt_ema.pth")
     print(f"Final checkpoints saved to {output_dir}")
 
@@ -2954,8 +2995,9 @@ def generate_samples_and_save_animation(args: ScriptArguments):
 
 
 if __name__ == "__main__":
+    import sys as _sys
     parser = HfArgumentParser(ScriptArguments)
-    script_args, *_ = parser.parse_args_into_dataclasses()
+    script_args, *_ = parser.parse_args_into_dataclasses(args=_normalize_cli_argv(_sys.argv[1:]))
     if script_args.do_train:
         train(script_args)
     if script_args.do_sample:

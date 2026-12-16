@@ -41,7 +41,12 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from .nn import timestep_embedding
-from .unet import AttentionBlock, UNetModelWrapper
+from .unet import (
+    AttentionBlock,
+    UNetModelWrapper,
+    configure_unet_fast,
+    set_sdpa_attention,
+)
 
 BACKBONES = ("unet_base", "unet_local", "convnext_v2")
 PADDING_MODES = ("zeros", "replicate", "reflect", "circular")
@@ -430,10 +435,27 @@ def backbone_config_from_args(args, use_checkpoint: bool | None = None) -> dict[
     return cfg
 
 
+def apply_unet_fast_from_args(model: nn.Module, args, allow_compile: bool = True) -> tuple[nn.Module, dict]:
+    """Apply U-Net fast flags from ScriptArguments or a dict (defaults all off = no-op)."""
+    return configure_unet_fast(
+        model,
+        unet_fast=bool(_get(args, "unet_fast", False)),
+        gn_bf16=bool(_get(args, "unet_gn_bf16", False)),
+        sdpa=bool(_get(args, "unet_sdpa", False)),
+        cast_after_out=bool(_get(args, "unet_cast_after_out", False)),
+        inplace_silu=bool(_get(args, "unet_inplace_silu", False)),
+        nonreentrant_ckpt=bool(_get(args, "unet_nonreentrant_ckpt", False)),
+        window_attn=int(_get(args, "unet_window_attn", 0) or 0),
+        compile_model=bool(allow_compile and _get(args, "unet_compile", False)),
+    )
+
+
 def build_flow_from_args(args, input_shape, use_checkpoint: bool | None = None) -> nn.Module:
     cfg = backbone_config_from_args(args, use_checkpoint=use_checkpoint)
     name = cfg.pop("backbone")
-    return build_flow(input_shape, name, **cfg)
+    model = build_flow(input_shape, name, **cfg)
+    model, _ = apply_unet_fast_from_args(model, args, allow_compile=False)
+    return model
 
 
 def write_backbone_json(path: Path, args, input_shape) -> None:
