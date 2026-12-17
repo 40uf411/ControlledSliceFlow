@@ -1,9 +1,13 @@
 """Various utilities for neural networks."""
 
+from __future__ import annotations
+
 import math
 
 import torch as th
 import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 
 # PyTorch 1.7 has SiLU, but we support PyTorch 1.5.
@@ -13,7 +17,19 @@ class SiLU(nn.Module):
 
 
 class GroupNorm32(nn.GroupNorm):
+    def __init__(self, *args, bf16_norm: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.bf16_norm = bool(bf16_norm)
+
     def forward(self, x):
+        if self.bf16_norm:
+            # Turn autocast off so PyTorch runs GroupNorm on the input dtype
+            # (e.g. bf16) without allocating full-volume fp32 activation copies;
+            # mean/var are still accumulated in fp32 inside the CUDA kernel.
+            with th.autocast(device_type=x.device.type, enabled=False):
+                w = self.weight.to(x.dtype) if self.weight is not None else None
+                b = self.bias.to(x.dtype) if self.bias is not None else None
+                return F.group_norm(x, self.num_groups, w, b, self.eps)
         return super().forward(x.float()).type(x.dtype)
 
 
@@ -103,7 +119,7 @@ def timestep_embedding(timesteps, dim, max_period=10000):
     return embedding
 
 
-def checkpoint(func, inputs, params, flag):
+def checkpoint(func, inputs, params, flag, use_nonreentrant: bool = False):
     """Evaluate a function without caching intermediate activations, allowing for reduced memory at
     the expense of extra compute in the backward pass.
 
@@ -112,8 +128,14 @@ def checkpoint(func, inputs, params, flag):
     :param params: a sequence of parameters `func` depends on but does not
                    explicitly take as arguments.
     :param flag: if False, disable gradient checkpointing.
+    :param use_nonreentrant: if True, use PyTorch's non-reentrant
+                             ``torch.utils.checkpoint.checkpoint`` (skipped under no_grad).
     """
     if flag:
+        if use_nonreentrant:
+            if not th.is_grad_enabled():
+                return func(*inputs)
+            return _torch_checkpoint(func, *inputs, use_reentrant=False)
         args = tuple(inputs) + tuple(params)
         return CheckpointFunction.apply(func, len(inputs), *args)
     else:

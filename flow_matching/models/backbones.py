@@ -41,7 +41,13 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
 
 from .nn import timestep_embedding
-from .unet import AttentionBlock, UNetModelWrapper
+from .unet import (
+    AttentionBlock,
+    UNetModelWrapper,
+    configure_unet_fast,
+    load_base_into_cond_model,
+    set_sdpa_attention,
+)
 
 BACKBONES = ("unet_base", "unet_local", "convnext_v2")
 PADDING_MODES = ("zeros", "replicate", "reflect", "circular")
@@ -107,14 +113,23 @@ def set_padding_mode(model: nn.Module, mode: str) -> int:
 # =====================================================================
 # A. Base U-Net
 # =====================================================================
-def build_unet_base(input_shape, num_channels: int = 48, num_res_blocks: int = 2,
-                    use_checkpoint: bool = False, **_unused) -> nn.Module:
+def build_unet_base(
+    input_shape,
+    num_channels: int = 48,
+    num_res_blocks: int = 2,
+    use_checkpoint: bool = False,
+    use_cond: bool = False,
+    cond_channels=(16, 32, 48, 64),
+    cond_mode: str = "add",
+    **_unused,
+) -> nn.Module:
     """The generator exactly as train.py constructs it (do not change: keys must match E100)."""
     return UNetModelWrapper(
         tuple(input_shape), num_channels=num_channels, num_res_blocks=num_res_blocks,
         num_classes=1, class_cond=False, dims=3, attention_resolutions="999999",
         use_checkpoint=use_checkpoint, use_fp16=False, dropout=0.0,
         resblock_updown=False, use_scale_shift_norm=False,
+        use_cond=bool(use_cond), cond_channels=tuple(cond_channels), cond_mode=str(cond_mode),
     )
 
 
@@ -411,6 +426,11 @@ def backbone_config_from_args(args, use_checkpoint: bool | None = None) -> dict[
     if name in ("unet_base", "unet_local"):
         cfg["num_channels"] = int(_get(args, "unet_num_channels", 48))
         cfg["num_res_blocks"] = int(_get(args, "unet_num_res_blocks", 2))
+        if bool(_get(args, "cond", False)) or bool(_get(args, "use_cond", False)) or bool(_get(args, "cond_finetune", False)):
+            cfg["use_cond"] = True
+            cc = _tuple(_get(args, "cond_channels", (16, 32, 48, 64)))
+            cfg["cond_channels"] = cc if cc is not None else (16, 32, 48, 64)
+            cfg["cond_mode"] = "spade" if bool(_get(args, "cond_spade", False)) else str(_get(args, "cond_mode", "add"))
     if name == "unet_local":
         cfg["norm"] = str(_get(args, "bb_norm", "layer"))
         cfg["bottleneck_attn"] = bool(_get(args, "bb_bottleneck_attn", False))
@@ -430,9 +450,31 @@ def backbone_config_from_args(args, use_checkpoint: bool | None = None) -> dict[
     return cfg
 
 
+def apply_unet_fast_from_args(model: nn.Module, args, allow_compile: bool = True) -> tuple[nn.Module, dict]:
+    """Apply U-Net fast flags from the CURRENT run's ScriptArguments or a dict (defaults off = no-op).
+
+    Never call this with a checkpoint's saved args: speed flags are chosen at run time.
+    ``unet_cast_after_out`` is inference-only and is not read here (see configure_unet_fast).
+    """
+    w = _get(args, "unet_window_attn", -1)
+    return configure_unet_fast(
+        model,
+        unet_fast=bool(_get(args, "unet_fast", False)),
+        gn_bf16=bool(_get(args, "unet_gn_bf16", False)),
+        sdpa=bool(_get(args, "unet_sdpa", False)),
+        inplace_silu=bool(_get(args, "unet_inplace_silu", False)),
+        nonreentrant_ckpt=bool(_get(args, "unet_nonreentrant_ckpt", False)),
+        window_attn=-1 if w is None else int(w),
+        compile_model=bool(allow_compile and _get(args, "unet_compile", False)),
+    )
+
+
 def build_flow_from_args(args, input_shape, use_checkpoint: bool | None = None) -> nn.Module:
     cfg = backbone_config_from_args(args, use_checkpoint=use_checkpoint)
     name = cfg.pop("backbone")
+    # Speed flags (--unet-fast etc.) are deliberately NOT applied here: this is also the
+    # checkpoint loader's path, and a checkpoint's saved training flags must never change
+    # how it runs later. Callers apply flags for the current run via apply_unet_fast_from_args.
     return build_flow(input_shape, name, **cfg)
 
 
@@ -478,8 +520,14 @@ def load_flow_from_checkpoint(path, device="cpu", input_shape=None, prefer_ema: 
     args = dict(saved_args or {})
     args.update(args_override or {})
     shape = tuple(int(v) for v in (input_shape or saved_shape or (1, 64, 64, 64)))
+    if not (args.get("use_cond") or args.get("cond") or args.get("cond_finetune")):
+        if any(k.startswith("cond_encoder.") for k in sd):
+            args["use_cond"] = True
     model = build_flow_from_args(args, shape, use_checkpoint=False)
-    model.load_state_dict(sd, strict=True)
+    if getattr(model, "use_cond", False) and not any(k.startswith("cond_encoder.") for k in sd):
+        load_base_into_cond_model(model, sd, verbose=True)
+    else:
+        model.load_state_dict(sd, strict=True)
     model.to(device).eval()
     cfg = backbone_config_from_args(args, use_checkpoint=False)
     info = {"weights": tag, "input_shape": list(shape), "path": str(path), **cfg,
@@ -499,7 +547,8 @@ def _sidecar_to_args(cfg: dict) -> dict:
          "norm": "bb_norm", "bottleneck_attn": "bb_bottleneck_attn", "padding_mode": "bb_padding_mode",
          "width": "cnx_width", "channel_mult": "cnx_channel_mult", "depths": "cnx_depths",
          "dec_depths": "cnx_dec_depths", "mid_depth": "cnx_mid_depth", "kernel_size": "cnx_kernel_size",
-         "mlp_ratio": "cnx_mlp_ratio", "grn": "cnx_grn", "channels_last": "cnx_channels_last", "dw_impl": "cnx_dw_impl", "sigma_dc": "sigma_dc"}
+         "mlp_ratio": "cnx_mlp_ratio", "grn": "cnx_grn", "channels_last": "cnx_channels_last", "dw_impl": "cnx_dw_impl", "sigma_dc": "sigma_dc",
+         "use_cond": "use_cond", "cond_channels": "cond_channels", "cond_mode": "cond_mode"}
     for k, v in cfg.items():
         if k in m:
             a[m[k]] = v

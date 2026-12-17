@@ -77,7 +77,18 @@ from flow_matching.datasets.image_datasets_p3D_ad import (
 )
 from flow_matching.models import UNetModel
 from flow_matching.models.backbones import (
-    BACKBONES, build_flow_from_args, describe_global_ops, write_backbone_json,
+    BACKBONES, apply_unet_fast_from_args, build_flow_from_args, describe_global_ops, write_backbone_json,
+)
+from flow_matching.models.unet import load_base_into_cond_model
+from flow_matching.cond_training import (
+    CondVolumeCache,
+    check_train_eval_disjoint,
+    generate_cond_reflow_buffer,
+    loss_continuation_band,
+    loss_given_clamped_mse,
+    reflow_cond_regression_epoch,
+    sample_cond_batch,
+    sample_slices_mask_aware,
 )
 from flow_matching.solver import ModelWrapper, ODESolver
 from flow_matching.training_utils import (
@@ -216,6 +227,17 @@ class ScriptArguments:
     unet_num_channels: int = 48      # (was 32)
     unet_num_res_blocks: int = 2     # (was 1)
     unet_use_checkpoint: bool = True # gradient checkpointing to fit memory
+
+    # ---- U-Net memory & speed optimisations (Part A; all default off = exact legacy) ----
+    # Run-time choices only: never re-applied from a checkpoint when it is loaded later.
+    # (The bf16 output-conv option is inference-only: see generation/sample_cond.py.)
+    unet_fast: bool = False               # master switch for the flags below (not compile)
+    unet_gn_bf16: bool = False            # GroupNorm in bf16 (autocast off inside call)
+    unet_sdpa: bool = False               # F.scaled_dot_product_attention (no [T,T] matrix)
+    unet_inplace_silu: bool = False       # inplace SiLU after norm + eager skip before out_layers
+    unet_nonreentrant_ckpt: bool = False  # torch.utils.checkpoint(..., use_reentrant=False)
+    unet_window_attn: int = -1            # -1 default (8 under --unet-fast, else global); 0 global; >0 w^3 windows
+    unet_compile: bool = False            # optional torch.compile(mode="default")
 
     # ---- Backbone study (flow_matching/models/backbones.py) ----
     # unet_base: the U-Net above, unchanged (arm A). unet_local: A with per-voxel
@@ -369,6 +391,43 @@ class ScriptArguments:
     dc_anchor_mode: str = "projection"
     dc_anchor_target: float = 1.0    # output response per unit c (raw output units)
 
+    # ---- Conditional architecture & fine-tune (Parts B & C; all default off) ----
+    cond: bool = False                 # enable multi-scale gated voxel conditioning in UNet
+    cond_spade: bool = False           # reserve: SPADE-style scale/shift at the 9 injection points
+    disc_join_channel: bool = False    # reserve: join-marking input channel for the critic
+    cond_finetune: bool = False        # master flag for Part C conditional fine-tuning
+    init_ckpt: str | None = None       # base checkpoint to initialise generator, EMA, critic
+    init_disc_ckpt: str | None = None  # optional full ckpt for critic weights when init_ckpt is weights-only
+    run_tag: str = ""                  # subfolder under output_dir so base runs are never overwritten
+    cond_cache: str | None = None      # directory built by tools/build_cond_cache.py
+    cond_uncond_per_batch: int = 2     # stratified unconditioned samples per batch (2 of 6)
+    cond_p_plane: float = 0.30         # real 2D training plane (priority)
+    cond_p_slab: float = 0.30          # slab (8..40 slices)
+    cond_p_lshape: float = 0.25        # L region (two orthogonal slabs, 12..24)
+    cond_p_corner: float = 0.15        # corner (three orthogonal slabs, 12..24)
+    cond_curriculum_epochs: int = 1    # first N epochs: real planes + slabs only
+    cond_binarize_prob: float = 0.85   # probability cached given voxels are binarised (sign)
+    cond_c_prior_prob: float = 0.20    # probability conditioned sample draws c from prior (else 0)
+    cond_c_from_known: bool = False    # reserve (off): shrunk c from given voxels' porosity
+    lambda_given: float = 0.3          # weight on clamped MSE on given voxels (before paste-back)
+    lambda_vel_tie: float = 1.0        # weight on velocity tie to frozen base on uncond samples
+    cond_cont_band: bool = True        # continuation band target from frozen base on ~50% of slab/L/corner
+    lambda_cont_band: float = 0.1      # weight on continuation band loss (within 8 voxels past join)
+    cond_cont_radius: int = 8          # radius in voxels for continuation band
+    cond_cont_prob: float = 0.50       # fraction of slab/L/corner samples using continuation band
+    cond_base_lr_mult: float = 0.25    # base UNet LR = learning_rate * cond_base_lr_mult
+    cond_ema_decay: float = 0.995      # EMA decay during conditional fine-tune
+    cond_warmup_steps: int = 100       # short linear LR warmup in steps for fine-tune
+    cond_reflow: bool = False          # code-ready conditional reflow mode (fp16 buffer, uncond-only reassign)
+    cond_reflow_teacher: str = "unroll"  # "unroll" (8 Euler steps) | "midpoint8"
+    log_every: int = 50                # console log cadence during conditional fine-tune
+    bench_every: int = 2               # micro-benchmark cadence (epochs) during conditional fine-tune
+    cond_stop_sv_points: float = 0.05  # early stop if uncond S_V moves > this (fraction of real S_V) from its step-0 value
+    cond_stop_min_gain: float = 0.70   # early stop if uncond gain falls below this
+    eval_sources: str | None = None    # path to real source.npy for micro-benchmark (eval only)
+    eval_gt64: str | None = None       # path to CSF_GT64 folder for micro-benchmark (eval only)
+    disable_comet: bool = False        # offline/smoke test switch to disable Comet logging
+
 # =====================================================================
 # Checkpoint helpers
 # =====================================================================
@@ -380,6 +439,47 @@ def _find_resume_checkpoint(output_dir: Path) -> Path | None:
     return last if last.exists() else None
 
 
+def _capture_rng_state(device: torch.device) -> dict:
+    import random as _py_random
+    state = {
+        "python": _py_random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+    }
+    if device.type == "cuda":
+        state["torch_cuda"] = torch.cuda.get_rng_state(device)
+    return state
+
+
+def _restore_rng_state(state: dict | None, device: torch.device) -> None:
+    if not state:
+        return
+    import random as _py_random
+    try:
+        if "python" in state:
+            _py_random.setstate(state["python"])
+        if "numpy" in state:
+            np.random.set_state(state["numpy"])
+        if "torch_cpu" in state:
+            torch.set_rng_state(state["torch_cpu"].cpu())
+        if device.type == "cuda" and "torch_cuda" in state:
+            torch.cuda.set_rng_state(state["torch_cuda"].cpu(), device)
+    except Exception as e:
+        print(f"WARNING: RNG state restore skipped ({e})")
+
+
+def _load_disc_state(disc: torch.nn.Module, disc_sd: dict, verbose: bool = True) -> None:
+    allowed = disc.join_parameter_names() if hasattr(disc, "join_parameter_names") else set()
+    missing, unexpected = disc.load_state_dict(disc_sd, strict=False)
+    if unexpected:
+        raise RuntimeError(f"Unexpected critic keys: {unexpected[:8]}")
+    bad = [k for k in missing if k not in allowed]
+    if bad:
+        raise RuntimeError(f"Missing critic keys: {bad[:8]}")
+    if verbose and missing:
+        print(f"[cond] Loaded base critic; zero-init join channel keys: {missing}")
+
+
 def _load_checkpoint_maybe(
     ckpt_path: Path,
     model: torch.nn.Module,
@@ -388,44 +488,93 @@ def _load_checkpoint_maybe(
     disc: torch.nn.Module | None = None,
     optimizer_D: torch.optim.Optimizer | None = None,
     flow_ema: torch.nn.Module | None = None,
+    scaler_G: GradScaler | None = None,
+    scaler_D: GradScaler | None = None,
+    scheduler_G=None,
+    scheduler_D=None,
+    restore_rng: bool = False,
+    load_info: dict | None = None,
 ) -> tuple[int, int]:
-    obj = torch.load(ckpt_path, map_location=device)
+    """Load a checkpoint into model/EMA/critic/optimizers. Every part that fails to load is
+    reported with a WARNING (a resume must never degrade silently). ``load_info`` (if given)
+    receives which optional states were restored, e.g. ``load_info["scheduler_restored"]``."""
+    info = load_info if load_info is not None else {}
+    obj = torch.load(ckpt_path, map_location=device, weights_only=False)
     if isinstance(obj, dict) and ("model_state_dict" in obj or "state_dict" in obj):
         sd = obj.get("model_state_dict", obj.get("state_dict"))
-        model.load_state_dict(sd, strict=True)
+        load_base_into_cond_model(model, sd, verbose=True)
         if disc is not None and "disc_state_dict" in obj:
-            disc.load_state_dict(obj["disc_state_dict"], strict=True)
+            _load_disc_state(disc, obj["disc_state_dict"], verbose=True)
         if flow_ema is not None:
             ema_sd = obj.get("ema_state_dict", sd)
             try:
-                flow_ema.load_state_dict(ema_sd, strict=True)
-            except Exception:
-                flow_ema.load_state_dict(sd, strict=True)
-        if optimizer_G is not None:
-            key = "optimizer_G_state_dict" if "optimizer_G_state_dict" in obj else "optimizer_state_dict"
-            if key in obj:
-                try:
-                    optimizer_G.load_state_dict(obj[key])
-                except Exception as e:
-                    print(f"WARNING: G optimizer load failed ({e})")
-        if optimizer_D is not None and "optimizer_D_state_dict" in obj:
-            try:
-                optimizer_D.load_state_dict(obj["optimizer_D_state_dict"])
+                load_base_into_cond_model(flow_ema, ema_sd, verbose=False)
             except Exception as e:
-                print(f"WARNING: D optimizer load failed ({e})")
+                print(f"WARNING: EMA state load failed ({e}); EMA re-initialised from model weights")
+                load_base_into_cond_model(flow_ema, sd, verbose=False)
+
+        def _load_opt(name, target, key):
+            if target is None:
+                return
+            if key not in obj:
+                print(f"WARNING: {name} state not in checkpoint; it starts fresh")
+                info[f"{name}_restored"] = False
+                return
+            try:
+                target.load_state_dict(obj[key])
+                info[f"{name}_restored"] = True
+            except Exception as e:
+                print(f"WARNING: {name} state load failed ({e}); it starts fresh")
+                info[f"{name}_restored"] = False
+
+        _load_opt("optimizer_G", optimizer_G,
+                  "optimizer_G_state_dict" if "optimizer_G_state_dict" in obj else "optimizer_state_dict")
+        _load_opt("optimizer_D", optimizer_D, "optimizer_D_state_dict")
+        _load_opt("scaler_G", scaler_G, "scaler_G_state_dict")
+        _load_opt("scaler_D", scaler_D, "scaler_D_state_dict")
+        _load_opt("scheduler_G", scheduler_G, "scheduler_G_state_dict")
+        _load_opt("scheduler_D", scheduler_D, "scheduler_D_state_dict")
+        info["scheduler_restored"] = bool(info.get("scheduler_G_restored", False))
+        if restore_rng:
+            if "rng_state" in obj:
+                _restore_rng_state(obj["rng_state"], device)
+            else:
+                print("WARNING: rng_state not in checkpoint; RNG streams not restored")
         return int(obj.get("epoch", 0)), int(obj.get("global_step", 0))
-    model.load_state_dict(obj, strict=True)
+    load_base_into_cond_model(model, obj, verbose=True)
     if flow_ema is not None:
-        flow_ema.load_state_dict(obj, strict=True)
+        load_base_into_cond_model(flow_ema, obj, verbose=False)
     return 0, 0
 
 
 # =====================================================================
 # EMA
 # =====================================================================
+def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Return the underlying module if wrapped by torch.compile."""
+    return getattr(model, "_orig_mod", model)
+
+
+def _normalize_cli_argv(argv: list[str]) -> list[str]:
+    """Allow both --foo-bar and --foo_bar with HfArgumentParser."""
+    out = []
+    for tok in argv:
+        if tok.startswith("--") and len(tok) > 2:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                out.append(k.replace("-", "_") + "=" + v)
+            else:
+                out.append(tok.replace("-", "_"))
+        else:
+            out.append(tok)
+    return out
+
+
 @torch.no_grad()
 def update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float):
-    for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+    src = _unwrap_model(model)
+    dst = _unwrap_model(ema_model)
+    for p_ema, p in zip(dst.parameters(), src.parameters()):
         p_ema.lerp_(p.data, 1.0 - decay)
 
 
@@ -622,6 +771,50 @@ def sample_prior_mixture(
 # =====================================================================
 # Unrolled policy — FIXED time labels, always-kept terminal state
 # =====================================================================
+def policy_generate_unrolled_cond(
+    args,
+    flow: torch.nn.Module,
+    batch: dict,
+    device: torch.device,
+    base_teacher: torch.nn.Module | None = None,
+):
+    """Unrolled Euler rollout for conditional fine-tune (Part C).
+
+    Calls ``encode_cond(x_known, cond_mask, cond_present)`` ONCE per rollout,
+    and computes velocity-tie loss on unconditioned samples against the frozen base checkpoint.
+    """
+    raw_flow = _unwrap_model(flow)
+    x0 = batch["x0"]
+    B = x0.size(0)
+    n_uncond = int(batch["n_uncond"])
+    cond_feats = raw_flow.encode_cond(
+        batch["x_known"], batch["cond_mask"], cond_present=batch["cond_present"]
+    )
+
+    z_cur = x0
+    step_velocities: list[torch.Tensor] = []
+    vel_tie_terms: list[torch.Tensor] = []
+    want_vel_tie = (base_teacher is not None and float(getattr(args, "lambda_vel_tie", 0.0)) > 0.0 and n_uncond > 0)
+
+    for k in range(args.unroll_steps):
+        t_pre = torch.full((B,), k * args.unroll_dt, device=device, dtype=torch.float32)
+        if args.detach_every and (k > 0) and (k % args.detach_every == 0):
+            z_cur = z_cur.detach()
+        v = flow(t=t_pre, x=z_cur, y=None, cond_feats=cond_feats)
+        step_velocities.append(v)
+        if want_vel_tie:
+            with torch.no_grad():
+                v_base = base_teacher(t=t_pre[:n_uncond], x=z_cur[:n_uncond].detach(), y=None)
+            vel_tie_terms.append((v[:n_uncond].float() - v_base.float()).pow(2).mean())
+        z_cur = z_cur + args.unroll_dt * v
+
+    loss_vel_tie = (
+        sum(vel_tie_terms) / len(vel_tie_terms)
+        if vel_tie_terms else z_cur.new_zeros((), dtype=torch.float32)
+    )
+    return z_cur, step_velocities, loss_vel_tie
+
+
 def policy_generate_unrolled(
     args,
     flow: torch.nn.Module,
@@ -798,6 +991,8 @@ def discriminator_train_step(
     fake_inter_pids: torch.Tensor | None,
     global_step: int,
     device: torch.device,
+    real_clean_join_masks: torch.Tensor | None = None,
+    fake_terminal_join_masks: torch.Tensor | None = None,
 ) -> dict[str, float]:
     optimizer_D.zero_grad(set_to_none=True)
 
@@ -825,11 +1020,13 @@ def discriminator_train_step(
         enabled=(args.use_amp and device.type == "cuda"),
     ):
         # ---- Terminal (clean) ----
-        real_term_scores = disc(real_clean_slices, timesteps=t_terminal_real, plane_ids=real_clean_pids)
+        real_term_scores = disc(real_clean_slices, timesteps=t_terminal_real, plane_ids=real_clean_pids,
+                                join_mask=real_clean_join_masks)
         fake_term_scores = disc(
             fake_terminal_slices.detach(),
             timesteps=t_terminal,
             plane_ids=fake_terminal_pids.detach(),
+            join_mask=fake_terminal_join_masks.detach() if fake_terminal_join_masks is not None else None,
         )
         if rpgan:
             d_loss_terminal = discriminator_loss_relativistic(real_term_scores, fake_term_scores)
@@ -1215,6 +1412,9 @@ def generator_train_step(
     z_terminal_traj: torch.Tensor | None = None,
     z_terminal_vol: torch.Tensor | None = None,   # [B,C,D,H,W] full terminal volumes (for diversity)
     c_field: torch.Tensor | None = None,          # [B,1,D,H,W] injected DC field (for anchor)
+    uncond_count: int | None = None,              # if set, restrict dc_anchor/div to [:uncond_count]
+    extra_losses: dict[str, tuple[float, torch.Tensor]] | None = None,
+    fake_terminal_join_masks: torch.Tensor | None = None,
     log_grad_norms: bool = False,
     experiment=None,
     global_step: int = 0,
@@ -1232,7 +1432,8 @@ def generator_train_step(
         enabled=(args.use_amp and device.type == "cuda"),
     ):
         # Terminal adversarial loss (dominant)
-        fake_scores_term = disc(fake_terminal_slices, timesteps=t_terminal, plane_ids=fake_terminal_pids)
+        fake_scores_term = disc(fake_terminal_slices, timesteps=t_terminal, plane_ids=fake_terminal_pids,
+                                join_mask=fake_terminal_join_masks)
         if getattr(args, "gan_loss", "nonsat") == "rpgan":
             if has_inter:
                 raise ValueError("gan_loss=rpgan supports the terminal loss only "
@@ -1340,9 +1541,11 @@ def generator_train_step(
         loss_dc_anchor = torch.zeros((), device=device)
         batch_spread_val = 0.0
         if z_terminal_vol is not None and (args.lambda_div > 0.0 or args.lambda_dc_anchor > 0.0):
-            B = z_terminal_vol.size(0)
+            z_dc = z_terminal_vol[:uncond_count] if uncond_count is not None else z_terminal_vol
+            c_dc = c_field[:uncond_count] if (c_field is not None and uncond_count is not None) else c_field
+            B = z_dc.size(0)
             # per-volume global mean in raw output space, in fp32 for a stable std
-            pv_mean = z_terminal_vol.float().reshape(B, -1).mean(dim=1)  # [B]
+            pv_mean = z_dc.float().reshape(B, -1).mean(dim=1)  # [B]
 
             if args.lambda_div > 0.0 and B >= 2:
                 # unbiased sample std (matches how GT sigma_target is measured)
@@ -1350,16 +1553,16 @@ def generator_train_step(
                 loss_div = (batch_spread - args.sigma_target).pow(2)
                 batch_spread_val = float(batch_spread.item())
 
-            if args.lambda_dc_anchor > 0.0 and c_field is not None and args.sigma_dc > 0.0:
+            if args.lambda_dc_anchor > 0.0 and c_dc is not None and args.sigma_dc > 0.0 and B > 0:
                 # Tie the output's response to the injected c (global and local) to
                 # dc_anchor_target. "projection" constrains only the c-driven part of
                 # the output; "legacy" also flattened texture (see training_utils).
                 pool = int(args.dc_anchor_pool) if getattr(args, "spatial_dc", False) else 1
                 if getattr(args, "dc_anchor_mode", "projection") == "legacy":
-                    loss_dc_anchor = dc_anchor_legacy(z_terminal_vol, c_field, int(args.dc_anchor_pool),
+                    loss_dc_anchor = dc_anchor_legacy(z_dc, c_dc, int(args.dc_anchor_pool),
                                                       bool(getattr(args, "spatial_dc", False)))
                 else:
-                    loss_dc_anchor = dc_anchor_projection(z_terminal_vol, c_field, pool=pool,
+                    loss_dc_anchor = dc_anchor_projection(z_dc, c_dc, pool=pool,
                                                           target_gain=float(args.dc_anchor_target))
 
         # Linear warmup on the diversity/anchor weights (avoids a spread shock
@@ -1396,6 +1599,12 @@ def generator_train_step(
             + args.lambda_smooth * loss_smooth
             + args.lambda_straight * loss_straight
         )
+        extra_logged = {}
+        if extra_losses:
+            for k_ex, (w_ex, t_ex) in extra_losses.items():
+                if w_ex > 0.0:
+                    loss_G = loss_G + float(w_ex) * t_ex
+                extra_logged[k_ex] = float(t_ex.detach().item())
 
     grad_norms = {}
     if log_grad_norms:
@@ -1456,6 +1665,7 @@ def generator_train_step(
         "fake_score_term": float(fake_scores_term.mean().item()),
         "fake_score_inter": float(fake_scores_inter.mean().item()) if has_inter else 0.0,
     }
+    result.update(extra_logged)
     result.update(grad_norms)
     return result
 
@@ -2253,18 +2463,130 @@ def reflow_regression_epoch(
 # =====================================================================
 # 9. TRAIN (orchestration: phases, cycles, resume)
 # =====================================================================
-def train(args: ScriptArguments):
-    experiment = comet_ml.Experiment(
-        project_name=os.environ.get("COMET_PROJECT"),
-        workspace=os.environ.get("COMET_WORKSPACE"),
-    )
-    experiment.log_parameters(vars(args))
-    experiment.set_name(args.exp)
+class _NoOpExperiment:
+    def log_parameters(self, *a, **kw): pass
+    def set_name(self, *a, **kw): pass
+    def log_image(self, *a, **kw): pass
+    def log_metrics(self, *a, **kw): pass
+    def log_metric(self, *a, **kw): pass
 
-    output_dir = Path(args.output_dir) / "cfm" / args.dataset
+
+def apply_cond_finetune_policy(args) -> None:
+    """Validate and pin the settings a conditional fine-tune (--cond-finetune) depends on.
+
+    Shared by train() and tools/smoke_cond.py so both run the same configuration.
+    """
+    args.cond = True
+    if args.lambda_adv_inter <= 0.0:
+        args.loss_frac = 0.0
+    if not args.run_tag:
+        raise ValueError("--cond-finetune requires a non-empty --run-tag so the base run is never overwritten")
+    if not args.init_ckpt:
+        raise ValueError(
+            "--cond-finetune requires --init-ckpt: without it the model starts from random weights and the "
+            "velocity tie and continuation band (which need the frozen base model) are silently disabled"
+        )
+    if float(args.lambda_div) > 0.0:
+        # Diversity is a batch statistic over unconditioned samples only (2 per batch here),
+        # which is mostly noise. The velocity tie to the frozen base guards unconditional output.
+        print(f"[cond] lambda_div={args.lambda_div} forced to 0.0 for the conditional fine-tune "
+              f"(batch spread from {args.cond_uncond_per_batch} volumes is noise); dc_anchor kept")
+        args.lambda_div = 0.0
+
+
+def _base_sd_from_obj(obj) -> dict:
+    """State dict of the base generator from a full checkpoint (EMA preferred) or a bare export."""
+    if isinstance(obj, dict) and any(k in obj for k in ("ema_state_dict", "model_state_dict", "state_dict")):
+        return obj.get("ema_state_dict") or obj.get("model_state_dict") or obj.get("state_dict")
+    return obj
+
+
+def build_base_teacher(args, input_shape, base_sd: dict, device: torch.device) -> torch.nn.Module:
+    """Frozen, unconditional copy of the base checkpoint (velocity tie, continuation band, U baseline).
+
+    Gets the current run's speed flags so it runs like the model it is compared against.
+    """
+    t_args = copy.copy(args)
+    t_args.cond = False
+    t_args.cond_finetune = False
+    teacher = build_flow_from_args(t_args, input_shape, use_checkpoint=False).to(device)
+    cond_prefixes = ("cond_input_conv.", "cond_encoder.", "cond_inject_enc.", "cond_inject_mid.", "cond_inject_dec.")
+    n_cond = sum(1 for k in base_sd if k.startswith(cond_prefixes))
+    if n_cond:
+        # A conditional checkpoint (e.g. --init-ckpt of a fine-tuned run for --cond-reflow): its
+        # unconditional path never touches the cond_* weights, so dropping them is exact.
+        base_sd = {k: v for k, v in base_sd.items() if not k.startswith(cond_prefixes)}
+        print(f"[cond] Teacher built from a conditional checkpoint: {n_cond} cond_* keys dropped (unconditional path)")
+    teacher.load_state_dict(base_sd, strict=True)
+    teacher, _ = apply_unet_fast_from_args(teacher, args, allow_compile=False)
+    teacher.requires_grad_(False)
+    teacher.eval()
+    return teacher
+
+
+# Settings that define the base model's training distribution. A fine-tune that differs on
+# any of these trains under a different prior, rollout or critic setup than the base saw.
+_BASE_MATCH_KEYS = (
+    "sigma_dc", "spatial_dc", "dc_anchor_pool", "dc_anchor_mode", "dc_anchor_target",
+    "unroll_steps", "unroll_dt", "adv_slices_per_sample", "adv_slice_strategy",
+    "volume_size", "crop_size", "image_size", "gan_loss", "unet_num_channels", "unet_num_res_blocks",
+)
+
+
+def warn_base_args_mismatch(args, *ckpt_paths) -> None:
+    """Warn (never fail) where this run's settings differ from the base run's saved args."""
+    for p in ckpt_paths:
+        if not p:
+            continue
+        try:
+            obj = torch.load(Path(p), map_location="cpu", weights_only=False)
+        except Exception as e:
+            print(f"[cond] WARNING: could not read {p} to compare settings ({e})")
+            continue
+        saved = obj.get("args") if isinstance(obj, dict) else None
+        if saved is None:
+            continue
+        if not isinstance(saved, dict):
+            saved = vars(saved)
+        diffs = [(k, saved[k], getattr(args, k)) for k in _BASE_MATCH_KEYS
+                 if k in saved and hasattr(args, k) and saved[k] != getattr(args, k)]
+        if diffs:
+            print(f"[cond] WARNING: settings differ from the base run saved in {p}:")
+            for k, old, new in diffs:
+                print(f"         {k}: base={old!r}  this run={new!r}")
+        else:
+            print(f"[cond] Settings match the base run saved in {p} ({len(_BASE_MATCH_KEYS)} keys checked)")
+        return
+    print("[cond] NOTE: no saved base-run args found to compare settings against")
+
+
+def train(args: ScriptArguments):
+    is_cond_ft = bool(getattr(args, "cond_finetune", False))
+    if is_cond_ft:
+        apply_cond_finetune_policy(args)
+
+    if bool(getattr(args, "disable_comet", False)):
+        experiment = _NoOpExperiment()
+    else:
+        experiment = comet_ml.Experiment(
+            project_name=os.environ.get("COMET_PROJECT"),
+            workspace=os.environ.get("COMET_WORKSPACE"),
+        )
+    experiment.log_parameters(vars(args))
+    experiment.set_name(args.run_tag or args.exp)
+
+    base_out = Path(args.output_dir) / args.run_tag if args.run_tag else Path(args.output_dir)
+    output_dir = base_out / "cfm" / args.dataset
     fig_dir = output_dir / "figs"
     output_dir.mkdir(parents=True, exist_ok=True)
     fig_dir.mkdir(parents=True, exist_ok=True)
+
+    if is_cond_ft:
+        check_train_eval_disjoint(
+            args.data_root,
+            eval_gt64=args.eval_gt64 or os.environ.get("CSF_GT64"),
+            eval_sources=args.eval_sources,
+        )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     set_seed(args.seed)
@@ -2315,6 +2637,12 @@ def train(args: ScriptArguments):
     if args.backbone not in BACKBONES:
         raise ValueError(f"backbone={args.backbone!r}; choose from {BACKBONES}")
     flow = build_flow_from_args(args, input_shape, use_checkpoint=args.unet_use_checkpoint).to(device)
+    flow_fast_info = {}
+    if (args.unet_fast or args.unet_gn_bf16 or args.unet_sdpa
+            or args.unet_inplace_silu or args.unet_nonreentrant_ckpt
+            or args.unet_window_attn >= 0):
+        flow, flow_fast_info = apply_unet_fast_from_args(flow, args, allow_compile=False)
+        print(f"U-Net fast flags active: {flow_fast_info}")
     write_backbone_json(output_dir / "backbone.json", args, input_shape)
     n_flow_params = sum(p.numel() for p in flow.parameters())
     print(f"Backbone: {args.backbone}  ({n_flow_params / 1e6:.2f} M params)  "
@@ -2328,6 +2656,9 @@ def train(args: ScriptArguments):
     flow_ema = copy.deepcopy(flow)
     flow_ema.requires_grad_(False)
     flow_ema.eval()
+    if args.unet_compile:
+        flow = torch.compile(flow, mode="default")
+        print("Applied torch.compile(mode='default') to flow")
 
     disc = ConditionalDiscriminator2D(
         in_channels=input_shape[0], base_channels=args.disc_base_channels,
@@ -2337,9 +2668,66 @@ def train(args: ScriptArguments):
         plane_embedding_dim=args.disc_plane_embedding_dim,
         cond_hidden_dim=args.disc_cond_hidden_dim, num_planes=3,
         dropout=args.disc_dropout, use_sn_D=args.disc_use_sn,
+        use_join_channel=bool(getattr(args, "disc_join_channel", False)),
     ).to(device)
 
-    optimizer_G = torch.optim.AdamW(flow.parameters(), lr=args.learning_rate, betas=(0.0, 0.99))
+    # ---- Optional base checkpoint init (--init-ckpt) & frozen base teacher ----
+    base_teacher: torch.nn.Module | None = None
+    cond_cache: CondVolumeCache | None = None
+    if is_cond_ft:
+        if args.cond_cache:
+            cond_cache = CondVolumeCache(args.cond_cache)
+            print(f"[cond] Loaded conditioning cache: {args.cond_cache} ({len(cond_cache)} volumes)")
+        else:
+            print("[cond] WARNING: --cond-cache not provided; slab/L/corner conditions will be generated on the fly")
+
+    def _init_from_base_ckpt():
+        nonlocal base_teacher
+        if not args.init_ckpt:
+            return
+        init_p = Path(args.init_ckpt)
+        if not init_p.exists():
+            raise FileNotFoundError(f"--init-ckpt not found: {init_p}")
+        obj = torch.load(init_p, map_location=device, weights_only=False)
+        # Prefer EMA weights when starting from an export or full ckpt; fallback to model_state_dict
+        base_sd = _base_sd_from_obj(obj)
+        disc_sd = obj.get("disc_state_dict") if isinstance(obj, dict) else None
+        load_base_into_cond_model(_unwrap_model(flow), base_sd, verbose=True)
+        load_base_into_cond_model(flow_ema, base_sd, verbose=False)
+        if disc_sd is None and args.init_disc_ckpt:
+            d_obj = torch.load(Path(args.init_disc_ckpt), map_location=device, weights_only=False)
+            disc_sd = d_obj.get("disc_state_dict") if isinstance(d_obj, dict) else d_obj
+        if disc_sd is not None:
+            _load_disc_state(disc, disc_sd, verbose=True)
+            print(f"[cond] Loaded critic state from {args.init_disc_ckpt or args.init_ckpt}")
+        else:
+            print(f"[cond] WARNING: no disc_state_dict found in {init_p} (and --init-disc-ckpt not set); critic starts fresh")
+
+        if is_cond_ft:
+            # Frozen base teacher (plain unconditional copy) for velocity tie & continuation band
+            base_teacher = build_base_teacher(args, input_shape, base_sd, device)
+            print(f"[cond] Initialised frozen base_teacher from {init_p}")
+            warn_base_args_mismatch(args, args.init_ckpt, args.init_disc_ckpt)
+
+    # Build optimizer (differential LRs and zero weight decay on cond modules during fine-tune)
+    if is_cond_ft:
+        raw_f = _unwrap_model(flow)
+        pg_map = raw_f.split_cond_parameters()
+        base_lr = args.learning_rate * float(args.cond_base_lr_mult)
+        param_groups = [
+            {"name": "base", "params": pg_map["base"], "lr": base_lr, "weight_decay": 0.01},
+            {"name": "encoder", "params": pg_map["encoder"], "lr": args.learning_rate, "weight_decay": 0.0},
+            {"name": "injections", "params": pg_map["injections"], "lr": args.learning_rate, "weight_decay": 0.0},
+            {"name": "input_cond", "params": pg_map["input_cond"], "lr": args.learning_rate, "weight_decay": 0.0},
+        ]
+        param_groups = [g for g in param_groups if len(g["params"]) > 0]
+        optimizer_G = torch.optim.AdamW(param_groups, betas=(0.0, 0.99))
+        print(f"[cond] Optimizer G param groups: " + ", ".join(
+            f"{g['name']}={sum(p.numel() for p in g['params'])/1e6:.3f}M (lr={g['lr']:.2e}, wd={g['weight_decay']})"
+            for g in param_groups
+        ))
+    else:
+        optimizer_G = torch.optim.AdamW(flow.parameters(), lr=args.learning_rate, betas=(0.0, 0.99))
     optimizer_D = torch.optim.AdamW(disc.parameters(), lr=args.disc_learning_rate, betas=(0.0, 0.99))
     scaler_G = GradScaler("cuda", enabled=(args.use_amp and device.type == "cuda"))
     scaler_D = GradScaler("cuda", enabled=(args.use_amp and device.type == "cuda"))
@@ -2351,9 +2739,13 @@ def train(args: ScriptArguments):
     steps_per_epoch = len(dataloader)
     sched_epochs = lr_schedule_epochs(args)
     total_steps = steps_per_epoch * sched_epochs
-    print(f"LR schedule: {args.lr_schedule} over {sched_epochs} adversarial epochs "
-          f"({total_steps} steps, warmup {args.warmup_epochs} epochs)")
-    warmup_steps = steps_per_epoch * args.warmup_epochs
+    if is_cond_ft:
+        warmup_steps = min(int(args.cond_warmup_steps), max(1, total_steps // 4))
+        print(f"[cond] LR schedule: {args.lr_schedule} over {sched_epochs} epochs ({total_steps} steps, warmup {warmup_steps} steps)")
+    else:
+        warmup_steps = steps_per_epoch * args.warmup_epochs
+        print(f"LR schedule: {args.lr_schedule} over {sched_epochs} adversarial epochs "
+              f"({total_steps} steps, warmup {args.warmup_epochs} epochs)")
     scheduler_G = build_lr_scheduler(optimizer_G, total_steps, warmup_steps, args.lr_schedule)
     scheduler_D = build_lr_scheduler(optimizer_D, total_steps, warmup_steps, args.lr_schedule)
 
@@ -2495,25 +2887,37 @@ def train(args: ScriptArguments):
         )
         experiment.log_metric("flow_grad_l2_step", math.sqrt(total_sq), step=step)
 
-    # ---- Resume ----
+    # ---- Resume or init from base checkpoint ----
     start_epoch, global_step = 0, 0
+    resumed_existing = False
     if args.resume:
         resume_path = _find_resume_checkpoint(output_dir)
         if resume_path is None:
-            print("Resume requested but no checkpoint found. Starting from scratch.")
+            print("Resume requested but no checkpoint found in output_dir.")
         else:
+            resumed_existing = True
+            resume_info: dict = {}
             start_epoch, global_step = _load_checkpoint_maybe(
-                resume_path, flow, device, optimizer_G, disc, optimizer_D, flow_ema,
+                resume_path, _unwrap_model(flow), device, optimizer_G, disc, optimizer_D, flow_ema,
+                scaler_G=scaler_G, scaler_D=scaler_D, scheduler_G=scheduler_G, scheduler_D=scheduler_D,
+                restore_rng=is_cond_ft, load_info=resume_info,
             )
             print(f"Resumed from {resume_path} | epoch={start_epoch}, step={global_step}")
-            # The schedules step once per ADVERSARIAL step; global_step also counts reflow
-            # steps, so fast-forwarding by global_step put a resumed run ahead of an
-            # uninterrupted one. Fast-forward by the adversarial steps actually taken.
+            # Fast-forward each scheduler whose state was not restored from the checkpoint
             n_sched = _adversarial_epochs_completed(args, start_epoch) * steps_per_epoch
-            for sched in [scheduler_G, scheduler_D]:
-                if sched:
+            for name, sched in (("scheduler_G", scheduler_G), ("scheduler_D", scheduler_D)):
+                if sched and not resume_info.get(f"{name}_restored", False):
+                    print(f"  {name}: fast-forwarding {n_sched} steps (state not restored)")
                     for _ in range(n_sched):
                         sched.step()
+            # Ensure frozen base_teacher is still built on resume during --cond-finetune
+            if is_cond_ft and args.init_ckpt:
+                obj_b = torch.load(Path(args.init_ckpt), map_location=device, weights_only=False)
+                base_teacher = build_base_teacher(args, input_shape, _base_sd_from_obj(obj_b), device)
+                del obj_b
+                print(f"[cond] Rebuilt frozen base_teacher from {args.init_ckpt} on resume")
+    if not resumed_existing and args.init_ckpt:
+        _init_from_base_ckpt()
 
     # =================================================================
     # MAIN LOOP
@@ -2563,24 +2967,123 @@ def train(args: ScriptArguments):
         epoch_clock["t"] = time.perf_counter()
         epoch_clock["step"] = global_step
 
-    def do_epoch_end(epoch_num: int, phase: str):
+    early_stop_state = {"copy_streak": 0, "stop_reason": None, "u_baseline": None}
+
+    def _bench_enabled() -> bool:
+        return bool(is_cond_ft and args.eval_sources and args.eval_gt64 and args.bench_every > 0)
+
+    def _init_u_baseline():
+        """Step-0 reference for the paired S_V early-stop rule.
+
+        Task U is unconditional, and the conditional model's unconditional path is bit-identical
+        to the base at step 0, so the frozen base teacher gives the step-0 value on the SAME 20
+        fixed noise/c draws used at every later check. Cached in bench_baseline.json so a resumed
+        run compares against the same numbers.
+        """
+        if not _bench_enabled():
+            return
+        bl_path = output_dir / "bench_baseline.json"
+        if bl_path.exists():
+            early_stop_state["u_baseline"] = json.loads(bl_path.read_text(encoding="utf-8"))
+            print(f"[cond] Loaded step-0 U baseline from {bl_path}: S_V={early_stop_state['u_baseline']['U_SV']:.4f}")
+            return
+        if base_teacher is None:
+            print("[cond] WARNING: no base teacher; paired S_V early-stop rule disabled")
+            return
+        from tools.bench_cond import run_uncond_micro
+        u0 = run_uncond_micro(base_teacher, args.eval_gt64, device, use_amp=args.use_amp)
+        bl = {"U_SV": u0["S_V"], "real_SV": u0["real_S_V"], "U_gain": u0["gain"],
+              "init_ckpt": str(args.init_ckpt), "step": int(global_step)}
+        bl_path.write_text(json.dumps(bl, indent=2), encoding="utf-8")
+        early_stop_state["u_baseline"] = bl
+        drift0 = (bl["U_SV"] - bl["real_SV"]) / max(bl["real_SV"], 1e-8)
+        print(f"[cond] Step-0 U baseline: S_V={bl['U_SV']:.4f} (real {bl['real_SV']:.4f}, {drift0:+.1%}), "
+              f"gain={bl['U_gain']:.3f}; stop if S_V moves > {args.cond_stop_sv_points:.0%} of real from here")
+    warn_state = {"given_early": [], "given_late": [], "given_warned": False, "d_recent": []}
+
+    def _run_micro_bench_and_check_stop(epoch_num: int):
+        if not _bench_enabled():
+            return
+        try:
+            from tools.bench_cond import run_micro_benchmark
+        except Exception as e:
+            print(f"[cond] micro-benchmark unavailable ({e})")
+            return
+        flow_ema.eval()
+        row = run_micro_benchmark(
+            model=flow_ema,
+            source_path=args.eval_sources,
+            gt64_dir=args.eval_gt64,
+            device=device,
+            use_amp=args.use_amp,
+            epoch=epoch_num,
+            step=global_step,
+            out_csv=output_dir / "bench.csv",
+        )
+        print(
+            f"[bench e{epoch_num:02d}] T1z repr={row['T1z_reproduced']:.3f} c1={row['T1z_cont_d1']:.3f} | "
+            f"T2 repr={row['T2_reproduced']:.3f} c1={row['T2_cont_d1']:.3f} c2={row['T2_cont_d2']:.3f} "
+            f"c4={row['T2_cont_d4']:.3f} slope={row['T2_porosity_slope']:+.2f} | "
+            f"U S_V={row['U_SV']:.4f} (real {row['real_SV']:.4f}) gain={row['U_gain']:.3f}"
+        )
+        # Early-stop rule 1: copying without continuing on T2 twice in a row
+        if row["T2_reproduced"] > 0.75 and row["T2_cont_d1"] < 0.25:
+            early_stop_state["copy_streak"] += 1
+            if early_stop_state["copy_streak"] >= 2:
+                early_stop_state["stop_reason"] = (
+                    f"copying without continuing twice in a row (T2_repr={row['T2_reproduced']:.3f} > 0.75, "
+                    f"T2_cont_d1={row['T2_cont_d1']:.3f} < 0.25)"
+                )
+        else:
+            early_stop_state["copy_streak"] = 0
+        # Early-stop rule 2 (paired): unconditional S_V moved more than cond_stop_sv_points
+        # (as a fraction of real S_V) from its step-0 value on the same 20 noise/c draws,
+        # or gain fell below cond_stop_min_gain.
+        bl = early_stop_state["u_baseline"]
+        if bl is not None:
+            sv_move = abs(row["U_SV"] - bl["U_SV"]) / max(bl["real_SV"], 1e-8)
+            print(f"[bench e{epoch_num:02d}] U S_V moved {sv_move:.1%} of real from step 0 "
+                  f"({bl['U_SV']:.4f} -> {row['U_SV']:.4f}; limit {args.cond_stop_sv_points:.0%})")
+            if sv_move > float(args.cond_stop_sv_points):
+                early_stop_state["stop_reason"] = (
+                    f"unconditional S_V moved {sv_move:.1%} of real from its step-0 value "
+                    f"({bl['U_SV']:.4f} -> {row['U_SV']:.4f}, paired draws)"
+                )
+        if early_stop_state["stop_reason"] is None and row["U_gain"] < float(args.cond_stop_min_gain):
+            early_stop_state["stop_reason"] = (
+                f"unconditional gain fell below {args.cond_stop_min_gain:.2f} ({row['U_gain']:.3f})"
+            )
+
+    def do_epoch_end(epoch_num: int, phase: str, is_final: bool = False):
         """Checkpoint + eval/figures at the end of any epoch (either phase)."""
         _log_epoch_cost(epoch_num, phase)
-        if args.save_every > 0 and (epoch_num % args.save_every == 0):
+        eff_save_every = 1 if is_cond_ft else args.save_every
+        if eff_save_every > 0 and (epoch_num % eff_save_every == 0):
             ckpt_path = output_dir / f"ckpt_epoch_{epoch_num:04d}.pth"
-            torch.save({
+            payload = {
                 "epoch": epoch_num, "global_step": global_step,
                 "phase": phase,
-                "model_state_dict": flow.state_dict(),
+                "model_state_dict": _unwrap_model(flow).state_dict(),
                 "ema_state_dict": flow_ema.state_dict(),
                 "optimizer_G_state_dict": optimizer_G.state_dict(),
                 "optimizer_D_state_dict": optimizer_D.state_dict(),
+                "scaler_G_state_dict": scaler_G.state_dict(),
+                "scaler_D_state_dict": scaler_D.state_dict(),
                 "disc_state_dict": disc.state_dict(),
+                "rng_state": _capture_rng_state(device),
                 "args": vars(args), "input_shape": tuple(input_shape),
-            }, ckpt_path)
-            torch.save(flow.state_dict(), output_dir / "ckpt.pth")
+            }
+            if scheduler_G is not None:
+                payload["scheduler_G_state_dict"] = scheduler_G.state_dict()
+            if scheduler_D is not None:
+                payload["scheduler_D_state_dict"] = scheduler_D.state_dict()
+            torch.save(payload, ckpt_path)
+            torch.save(_unwrap_model(flow).state_dict(), output_dir / "ckpt.pth")
             torch.save(flow_ema.state_dict(), output_dir / "ckpt_ema.pth")
             print(f"Checkpoint saved: {ckpt_path}  (phase={phase})")
+
+        if is_cond_ft and args.bench_every > 0 and ((epoch_num % args.bench_every == 0) or is_final):
+            _run_micro_bench_and_check_stop(epoch_num)
 
         if args.eval_every > 0 and (epoch_num % args.eval_every == 0):
             _save_epoch_figures(epoch_num)
@@ -2597,41 +3100,97 @@ def train(args: ScriptArguments):
         flow.train()
         disc.train()
         pbar = tqdm(dataloader, desc=f"[adv] Epoch {epoch_idx + 1:3d}/{total_label}")
-        for real_seed_imgs, _ in pbar:
+        for real_seed_imgs, real_seed_pids in pbar:
+            step_t0 = time.perf_counter()
             real_seed_imgs = real_seed_imgs.to(device, non_blocking=True)
+            real_seed_pids = real_seed_pids.to(device, non_blocking=True)
             B = real_seed_imgs.size(0)
 
-            # ---- Generate fake volumes (with gradient) ----
-            with autocast(
-                device_type=device.type,
-                dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-                enabled=(args.use_amp and device.type == "cuda"),
-            ):
-                z_terminal, inter_vols, inter_t, step_velocities, z_init, c_field, prior_mode = policy_generate_unrolled(
-                    args, flow, B, input_shape, device,
-                )
+            fake_term_jmasks = None
+            real_clean_jmasks = None
+            extra_g_losses = None
+            uncond_count = None
 
-            # Terminal fake slices (grad-enabled)
-            fake_term_slices, _fake_term_t, fake_term_pids = sample_slices_from_volumes_multiplane(
-                args,
-                volumes=z_terminal,
-                t_batch=torch.ones(B, device=device),
-                device=device,
-            )
-
-            # Intermediate fake slices (grad-enabled, possibly empty)
-            if inter_vols.numel() > 0:
-                fake_inter_slices, fake_inter_t_s, fake_inter_pids = sample_slices_from_volumes_multiplane(
-                    args, volumes=inter_vols, t_batch=inter_t, device=device,
+            if is_cond_ft:
+                cond_batch = sample_cond_batch(
+                    batch_size=B, input_shape=input_shape, device=device, args=args,
+                    epoch_idx=epoch_idx, real_planes_imgs=real_seed_imgs, real_planes_pids=real_seed_pids,
+                    cache=cond_cache, base_teacher=base_teacher, sample_prior_fn=sample_prior_mixture,
                 )
-            else:
+                with autocast(
+                    device_type=device.type,
+                    dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+                    enabled=(args.use_amp and device.type == "cuda"),
+                ):
+                    z_terminal_raw, step_velocities, loss_vel_tie = policy_generate_unrolled_cond(
+                        args, flow, cond_batch, device, base_teacher=base_teacher,
+                    )
+                loss_given = loss_given_clamped_mse(
+                    z_terminal_raw, cond_batch["x_known"], cond_batch["cond_mask"], cond_batch["cond_present"]
+                )
+                loss_cont = loss_continuation_band(
+                    z_terminal_raw, cond_batch["cont_target"], cond_batch["cont_mask"]
+                )
+                extra_g_losses = {
+                    "loss_given": (float(args.lambda_given), loss_given),
+                    "loss_vel_tie": (float(args.lambda_vel_tie), loss_vel_tie),
+                    "loss_cont_band": (float(args.lambda_cont_band) if args.cond_cont_band else 0.0, loss_cont),
+                }
+                # Paste given voxels on the terminal volume ONLY (conditioned samples only)
+                cp_view = cond_batch["cond_present"].view(B, 1, 1, 1, 1)
+                m_paste = cond_batch["cond_mask"] * cp_view
+                z_terminal_pasted = m_paste * cond_batch["x_known"].to(dtype=z_terminal_raw.dtype) + (1.0 - m_paste) * z_terminal_raw
+                z_terminal = z_terminal_raw
+                z_init = cond_batch["x0"]
+                c_field = cond_batch["c_field"]
+                uncond_count = int(cond_batch["n_uncond"])
+                inter_vols = torch.empty((0, *input_shape), device=device, dtype=z_terminal_raw.dtype)
+                inter_t = torch.empty((0,), device=device, dtype=torch.float32)
+
+                fake_term_slices, fake_term_pids, fake_term_jmasks = sample_slices_mask_aware(
+                    volumes=z_terminal_pasted,
+                    cond_mask=cond_batch["cond_mask"],
+                    cond_present=cond_batch["cond_present"],
+                    slices_per_sample=args.adv_slices_per_sample,
+                    crossing_frac=0.5,
+                    return_join_masks=bool(args.disc_join_channel),
+                    strategy=args.adv_slice_strategy,
+                )
                 fake_inter_slices = fake_inter_t_s = fake_inter_pids = None
+            else:
+                # ---- Generate fake volumes (with gradient) ----
+                with autocast(
+                    device_type=device.type,
+                    dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+                    enabled=(args.use_amp and device.type == "cuda"),
+                ):
+                    z_terminal, inter_vols, inter_t, step_velocities, z_init, c_field, prior_mode = policy_generate_unrolled(
+                        args, flow, B, input_shape, device,
+                    )
+
+                # Terminal fake slices (grad-enabled)
+                fake_term_slices, _fake_term_t, fake_term_pids = sample_slices_from_volumes_multiplane(
+                    args,
+                    volumes=z_terminal,
+                    t_batch=torch.ones(B, device=device),
+                    device=device,
+                )
+
+                # Intermediate fake slices (grad-enabled, possibly empty)
+                if inter_vols.numel() > 0:
+                    fake_inter_slices, fake_inter_t_s, fake_inter_pids = sample_slices_from_volumes_multiplane(
+                        args, volumes=inter_vols, t_batch=inter_t, device=device,
+                    )
+                else:
+                    fake_inter_slices = fake_inter_t_s = fake_inter_pids = None
 
             # ---- Fetch reals ----
             n_terminal_reals = fake_term_slices.size(0)
             real_clean_imgs, real_clean_pids = _next_real_batch_exact(
                 adv_real_iter, n_terminal_reals, device
             )
+            if args.disc_join_channel and fake_term_jmasks is not None:
+                real_clean_jmasks = torch.zeros_like(real_clean_imgs)
             if fake_inter_slices is not None:
                 n_inter_reals = fake_inter_slices.size(0)
                 real_corr_imgs, real_corr_pids = _next_real_batch_exact(
@@ -2659,6 +3218,8 @@ def train(args: ScriptArguments):
                     fake_inter_pids=fake_inter_pids,
                     global_step=global_step,
                     device=device,
+                    real_clean_join_masks=real_clean_jmasks,
+                    fake_terminal_join_masks=fake_term_jmasks,
                 )
 
             # ---- G step ----
@@ -2679,18 +3240,59 @@ def train(args: ScriptArguments):
                 z_terminal_traj=z_terminal,
                 z_terminal_vol=z_terminal,   # full volumes for the diversity statistic
                 c_field=c_field,             # injected DC field for the anchor
+                uncond_count=uncond_count,
+                extra_losses=extra_g_losses,
+                fake_terminal_join_masks=fake_term_jmasks,
                 log_grad_norms=should_log_grads,
                 experiment=experiment,
                 global_step=global_step,
             )
             disc.requires_grad_(True)
 
-            # EMA
-            if global_step >= args.ema_start_step:
+            # EMA (in cond fine-tune, update from step 0 with cond_ema_decay = 0.995)
+            if is_cond_ft:
+                update_ema(flow_ema, flow, float(args.cond_ema_decay))
+            elif global_step >= args.ema_start_step:
                 update_ema(flow_ema, flow, args.ema_decay)
 
             if scheduler_G: scheduler_G.step()
             if scheduler_D: scheduler_D.step()
+
+            # Per-50-step console logging & non-fatal warnings in conditional fine-tune
+            if is_cond_ft:
+                lg_val = g_metrics.get("loss_given", 0.0)
+                if global_step < 200:
+                    warn_state["given_early"].append(lg_val)
+                elif 1500 <= global_step <= 2000:
+                    warn_state["given_late"].append(lg_val)
+                if global_step >= 2000 and not warn_state["given_warned"] and warn_state["given_early"] and warn_state["given_late"]:
+                    if float(np.mean(warn_state["given_late"])) >= float(np.mean(warn_state["given_early"])):
+                        print(f"[WARNING step {global_step}] loss_given has not fallen after 2000 steps "
+                              f"({np.mean(warn_state['given_early']):.4f} -> {np.mean(warn_state['given_late']):.4f})")
+                    warn_state["given_warned"] = True
+                warn_state["d_recent"].append(d_metrics["loss_D"])
+                if len(warn_state["d_recent"]) > 50:
+                    warn_state["d_recent"].pop(0)
+                if global_step > 0 and (global_step % max(1, int(args.log_every)) == 0):
+                    if len(warn_state["d_recent"]) >= 50 and float(np.mean(warn_state["d_recent"])) < 0.02:
+                        print(f"[WARNING step {global_step}] critic loss collapsed near 0 "
+                              f"(mean50={np.mean(warn_state['d_recent']):.4f})")
+                    # Gradient norms per group (base, encoder, injections, input_cond)
+                    gn_parts = []
+                    for pg in optimizer_G.param_groups:
+                        sq = sum(p.grad.detach().float().pow(2).sum().item() for p in pg["params"] if p.grad is not None)
+                        gn_parts.append(f"{pg.get('name','g')}={math.sqrt(sq):.3f}")
+                    step_dt = time.perf_counter() - step_t0
+                    peak_gb = (torch.cuda.max_memory_allocated(device) / (1024 ** 3)) if device.type == "cuda" else 0.0
+                    print(
+                        f"[step {global_step:5d} | e{epoch_idx+1}/{total_label}] "
+                        f"G={g_metrics['loss_G']:.3f} D={d_metrics['loss_D']:.3f} adv={g_metrics['loss_adv_term']:.3f} "
+                        f"given={g_metrics.get('loss_given',0):.4f} vtie={g_metrics.get('loss_vel_tie',0):.4f} "
+                        f"cont={g_metrics.get('loss_cont_band',0):.4f} sm={g_metrics['loss_smooth']:.4f} "
+                        f"dc={g_metrics['loss_dc_anchor']:.5f} | grad({', '.join(gn_parts)}) "
+                        f"| {step_dt:.2f}s/step | peak={peak_gb:.2f}GB",
+                        flush=True,
+                    )
 
             # Logging
             experiment.log_metrics({
@@ -2801,7 +3403,7 @@ def train(args: ScriptArguments):
         # weights are otherwise a step ahead of the teacher they regress onto.
         # (Only at the start of a block: a run resumed inside the block keeps its student.)
         if getattr(args, "reflow_init_from_ema", False) and start_local_epoch == 0:
-            flow.load_state_dict(flow_ema.state_dict())
+            _unwrap_model(flow).load_state_dict(flow_ema.state_dict())
         # Fresh optimizer + scaler for the reflow objective (do NOT reuse adv Adam state),
         # with a short linear warmup so the first Adam steps do not jolt the model.
         optimizer_R = torch.optim.AdamW(flow.parameters(), lr=args.reflow_lr, betas=(0.9, 0.99))
@@ -2824,22 +3426,38 @@ def train(args: ScriptArguments):
                     target_gen.load_state_dict(flow_ema.state_dict())
                     target_gen.eval()
                     print(f"[reflow] (re)generating buffer from EMA at local epoch {le}...")
-                    n_sh = generate_reflow_buffer(args, target_gen, input_shape, device, buffer_dir)
-                    print(f"  wrote {n_sh} shards")
-                    if args.reflow_reassign_pairs:
-                        assign_stats = reassign_reflow_buffer(args, buffer_dir)
-                        try:
-                            experiment.log_metrics({f"reflow_assignment/{k}": v for k, v in assign_stats.items()},
-                                                   step=global_step)
-                        except Exception as e:
-                            print(f"  reassignment metrics not logged: {e}")
+                    if bool(getattr(args, "cond_reflow", False)):
+                        n_sh = generate_cond_reflow_buffer(
+                            args, target_gen, input_shape, device, buffer_dir,
+                            real_iter=adv_real_iter, cache=cond_cache,
+                            sample_prior_fn=sample_prior_mixture, next_real_fn=_next_real_batch_exact,
+                        )
+                        print(f"  wrote {n_sh} conditional fp16 shards")
                     else:
-                        print("  source--endpoint reassignment disabled")
-                global_step = reflow_regression_epoch(
-                    args, flow, flow_ema, optimizer_R, scaler_R,
-                    buffer_dir, device, experiment, global_step,
-                    scheduler_R=scheduler_R,
-                )
+                        n_sh = generate_reflow_buffer(args, target_gen, input_shape, device, buffer_dir)
+                        print(f"  wrote {n_sh} shards")
+                        if args.reflow_reassign_pairs:
+                            assign_stats = reassign_reflow_buffer(args, buffer_dir)
+                            try:
+                                experiment.log_metrics({f"reflow_assignment/{k}": v for k, v in assign_stats.items()},
+                                                       step=global_step)
+                            except Exception as e:
+                                print(f"  reassignment metrics not logged: {e}")
+                        else:
+                            print("  source--endpoint reassignment disabled")
+                if bool(getattr(args, "cond_reflow", False)):
+                    global_step = reflow_cond_regression_epoch(
+                        args, flow, flow_ema, optimizer_R, scaler_R,
+                        buffer_dir, device, experiment, global_step,
+                        update_ema_fn=update_ema, unwrap_fn=_unwrap_model,
+                        scheduler_R=scheduler_R,
+                    )
+                else:
+                    global_step = reflow_regression_epoch(
+                        args, flow, flow_ema, optimizer_R, scaler_R,
+                        buffer_dir, device, experiment, global_step,
+                        scheduler_R=scheduler_R,
+                    )
                 ge += 1
                 do_epoch_end(ge, phase="reflow")
         finally:
@@ -2889,22 +3507,29 @@ def train(args: ScriptArguments):
               f"local epoch {start_local}")
 
     global_epoch = completed
+    _init_u_baseline()
     _reset_epoch_clock()
     for bi in range(start_block, len(phase_plan)):
+        if early_stop_state["stop_reason"] is not None:
+            print(f"[EARLY STOP] {early_stop_state['stop_reason']}")
+            break
         phase, count = phase_plan[bi]
         local0 = start_local if bi == start_block else 0
         if phase == "adv":
             for le in range(local0, count):
+                if early_stop_state["stop_reason"] is not None:
+                    print(f"[EARLY STOP] {early_stop_state['stop_reason']}")
+                    break
                 run_adversarial_epoch(global_epoch, total_epochs)
                 global_epoch += 1
-                do_epoch_end(global_epoch, phase="adv")
+                do_epoch_end(global_epoch, phase="adv", is_final=(global_epoch == total_epochs))
         else:  # reflow
             global_epoch = run_reflow_block(
                 n_epochs=count, start_local_epoch=local0,
                 total_label=total_epochs, global_epoch_at_start=global_epoch,
             )
 
-    torch.save(flow.state_dict(), output_dir / "ckpt.pth")
+    torch.save(_unwrap_model(flow).state_dict(), output_dir / "ckpt.pth")
     torch.save(flow_ema.state_dict(), output_dir / "ckpt_ema.pth")
     print(f"Final checkpoints saved to {output_dir}")
 
@@ -2913,7 +3538,13 @@ def train(args: ScriptArguments):
 # Final-pass sampling (post-training)
 # =====================================================================
 def generate_samples_and_save_animation(args: ScriptArguments):
-    output_dir = Path(args.output_dir) / "cfm" / args.dataset
+    if args.cond_finetune:
+        args.cond = True
+    output_dir = (
+        Path(args.output_dir) / args.run_tag / "cfm" / args.dataset
+        if args.run_tag
+        else Path(args.output_dir) / "cfm" / args.dataset
+    )
     assert output_dir.is_dir(), f"Output directory {output_dir} does not exist"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     set_seed(args.seed)
@@ -2954,8 +3585,9 @@ def generate_samples_and_save_animation(args: ScriptArguments):
 
 
 if __name__ == "__main__":
+    import sys as _sys
     parser = HfArgumentParser(ScriptArguments)
-    script_args, *_ = parser.parse_args_into_dataclasses()
+    script_args, *_ = parser.parse_args_into_dataclasses(args=_normalize_cli_argv(_sys.argv[1:]))
     if script_args.do_train:
         train(script_args)
     if script_args.do_sample:
