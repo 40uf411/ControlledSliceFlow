@@ -1,4 +1,4 @@
-# Workstation Runbook: Conditional Fine-Tune (`feat/cond-finetune`)
+# Workstation Runbook: Conditional Fine-Tune (merged into `main`)
 
 Target machine: Linux, one NVIDIA A100 MIG slice (`3g.40gb`, 40 GB VRAM).  
 All commands run from the repository root (`ControlledSliceFlow/`).
@@ -36,8 +36,8 @@ export OUT_DIR="outputs_cond"
 
 ```bash
 git fetch origin
-git checkout feat/cond-finetune
-git pull --ff-only origin feat/cond-finetune
+git checkout main
+git pull --ff-only origin main
 
 nvidia-smi
 python -c "import torch, numpy, scipy; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0))"
@@ -45,7 +45,7 @@ df -h .
 ls -lh "$CKPT_E90" "$CKPT_E100" "$FULL_CKPT_DISC" "$EVAL_SOURCES"
 ```
 
-**PASS criterion:** On `feat/cond-finetune`, A100 40 GB visible, `torch.cuda.is_available() == True`, at least 15 GB free disk, all checkpoint/data paths exist.
+**PASS criterion:** On `main` at or after `3ec1539`, A100 40 GB visible, `torch.cuda.is_available() == True`, at least 15 GB free disk, all checkpoint/data paths exist.
 
 ### Step 1b: Content leakage check, 2D training images vs evaluation cubes (CPU, a few minutes)
 
