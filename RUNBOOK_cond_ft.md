@@ -89,6 +89,7 @@ python tools/check_unet_fast.py \
 - Raw-velocity section: every sub-flag (`gn_bf16`, `sdpa`, `inplace_silu`, `nonreentrant_ckpt`, `window_attn_8`, `cast_after_out`, `unet_fast`) shows `PASS` at 64³ and 128³: at every call, error `<= max(1e-2, floor)` (`--floor-mult`, default 1.0). `x floor` is the worst ratio to the floor; at or below ~1 the flag adds no more error than autocast already does. Windowed configs at 128³ are `INFO` only.
 - `64^3 unet_fast`: `sign_diff <= max(1e-3, sign floor)`, `d_phi` near `0.0000`.
 - `128^3 unet_fast_global`: same rule.
+- If `gn_bf16` fails, `python tools/diag_gn_bf16.py --ckpt "$CKPT_BASE" --out-json "$OUT_DIR/diag_gn_bf16.json"` (~5 min) splits its error into causes (output rounding, weight/bias rounding, bf16 kernel), ranks the GroupNorm layers by contribution, and times each flag set.
 - The 256³ single-pass row is information only; an OOM there does not fail the step (256³ generation uses tiling).
 - Training benchmark: `non_finite=0`, similar losses/grad norms, lower peak VRAM and equal or faster step time.
 - Prints `OVERALL: PASS`.
