@@ -78,7 +78,10 @@ def main(argv=None):
     S = int(args.size)
     shape = (1, S, S, S)
 
-    if args.synthetic or not args.ckpt:
+    if not args.synthetic and not args.ckpt:
+        sys.exit("ERROR: --ckpt is empty (is $CKPT_BASE set? run: source cond_ft_env.sh). "
+                 "Pass --synthetic to test with random weights.")
+    if args.synthetic:
         torch.manual_seed(args.seed)
         m_old = build_flow(shape, "unet_base", num_channels=48, num_res_blocks=2, use_checkpoint=False).to(device).eval()
         # A freshly constructed UNet has zero_module on self.out[-1]; perturb it so synthetic outputs are non-zero.

@@ -84,6 +84,9 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if not args.synthetic and not args.ckpt:
+        sys.exit("ERROR: --ckpt is empty (is $CKPT_BASE set? run: source cond_ft_env.sh). "
+                 "Pass --synthetic to test with random weights.")
     import train as T
 
     device = torch.device(args.device)

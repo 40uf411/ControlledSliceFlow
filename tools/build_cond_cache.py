@@ -108,7 +108,10 @@ def main(argv=None):
         raise SystemExit(f"gen_size ({G}) must be >= crop_size ({C}) with even margin")
     pad = (G - C) // 2
 
-    if args.synthetic or not args.ckpt:
+    if not args.synthetic and not args.ckpt:
+        sys.exit("ERROR: --ckpt is empty (is $CKPT_BASE set? run: source cond_ft_env.sh). "
+                 "Pass --synthetic to test with random weights.")
+    if args.synthetic:
         torch.manual_seed(args.seed)
         model = build_flow((1, C, C, C), "unet_base", num_channels=48, num_res_blocks=2, use_checkpoint=False).to(device).eval()
         info = {"weights": "synthetic", "ckpt_sigma_dc": 0.14}

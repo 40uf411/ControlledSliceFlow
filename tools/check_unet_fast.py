@@ -145,7 +145,10 @@ def make_noise_and_c(S: int, seed: int, sigma_dc: float, device: torch.device) -
 
 
 def load_base(args, device: torch.device, size: int = 64):
-    if args.synthetic or not args.ckpt:
+    if not args.synthetic and not args.ckpt:
+        sys.exit("ERROR: --ckpt is empty (is $CKPT_BASE set? run: source cond_ft_env.sh). "
+                 "Pass --synthetic to test with random weights.")
+    if args.synthetic:
         torch.manual_seed(0)
         model = build_flow((1, size, size, size), "unet_base", num_channels=48, num_res_blocks=2, use_checkpoint=False)
         # Zero-initialised layers (output conv, residual out-convs, attention proj_out) would make

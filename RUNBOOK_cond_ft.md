@@ -5,7 +5,9 @@ All commands run from the repository root (`ControlledSliceFlow/`).
 
 ---
 
-## Configuration variables (edit paths if needed, then paste into shell)
+## Configuration variables
+
+**Run `source cond_ft_env.sh` in every new shell or tmux window** (edit paths in that file). Without it `$CKPT_BASE` is empty; the tools now stop with an error instead of silently testing random weights. After Step 3, add the chosen `UNET_FAST_FLAG` to the file or export it again. The file sets the same values as this block:
 
 ```bash
 # Base checkpoint candidates (weights-only exports)
