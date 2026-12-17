@@ -556,15 +556,16 @@ def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
 
 
 def _normalize_cli_argv(argv: list[str]) -> list[str]:
-    """Allow both --foo-bar and --foo_bar with HfArgumentParser."""
+    """Allow both --foo-bar and --foo_bar with HfArgumentParser.
+
+    Only the dashes inside the option name change; the leading ``--`` and any
+    ``=value`` part are kept as they are.
+    """
     out = []
     for tok in argv:
         if tok.startswith("--") and len(tok) > 2:
-            if "=" in tok:
-                k, v = tok.split("=", 1)
-                out.append(k.replace("-", "_") + "=" + v)
-            else:
-                out.append(tok.replace("-", "_"))
+            k, sep, v = tok.partition("=")
+            out.append("--" + k[2:].replace("-", "_") + sep + v)
         else:
             out.append(tok)
     return out
