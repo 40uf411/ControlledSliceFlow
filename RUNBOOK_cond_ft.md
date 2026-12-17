@@ -83,9 +83,11 @@ python tools/check_unet_fast.py \
 
 **Expected time:** ~10–15 min (includes 100 base + 100 fast training steps and 256³ single-pass check).  
 **PASS criterion:**
-- Raw-velocity section: every sub-flag (`gn_bf16`, `sdpa`, `inplace_silu`, `nonreentrant_ckpt`, `window_attn_8`, `cast_after_out`, `unet_fast`) shows `PASS` (worst per-call relative L2 velocity error `<= 1e-2`) at 64³ and 128³; windowed configs at 128³ are `INFO` only. Read the per-call numbers too: an error that grows call after call is a problem even under the tolerance.
-- `64^3 unet_fast`: `sign_diff <= 1.00e-03`, `d_phi` near `0.0000`.
-- `128^3 unet_fast_global`: `sign_diff <= 1.00e-03`.
+- Each size starts with a `[REF ] floor bf16 vs fp32` row: how far bf16 autocast alone (the precision the base was trained in) moves the base model from fp32. Flags are judged against it.
+- Raw-velocity section: every sub-flag (`gn_bf16`, `sdpa`, `inplace_silu`, `nonreentrant_ckpt`, `window_attn_8`, `cast_after_out`, `unet_fast`) shows `PASS` at 64³ and 128³: at every call, error `<= max(1e-2, floor)` (`--floor-mult`, default 1.0). `x floor` is the worst ratio to the floor; at or below ~1 the flag adds no more error than autocast already does. Windowed configs at 128³ are `INFO` only.
+- `64^3 unet_fast`: `sign_diff <= max(1e-3, sign floor)`, `d_phi` near `0.0000`.
+- `128^3 unet_fast_global`: same rule.
+- The 256³ single-pass row is information only; an OOM there does not fail the step (256³ generation uses tiling).
 - Training benchmark: `non_finite=0`, similar losses/grad norms, lower peak VRAM and equal or faster step time.
 - Prints `OVERALL: PASS`.
 

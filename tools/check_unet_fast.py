@@ -64,6 +64,9 @@ def parse_args(argv=None):
     p.add_argument("--vel-rel-tol", type=float, default=1e-2,
                    help="PASS threshold on the worst per-call relative L2 velocity error (per sub-flag)")
     p.add_argument("--vel-n", type=int, default=2, help="Volumes per size for the velocity-error check")
+    p.add_argument("--floor-mult", type=float, default=1.0,
+                   help="A flag also passes if its error is <= floor-mult x the bf16-vs-fp32 error of the "
+                        "base model itself (velocity per call, and sign_diff). 0 = absolute tolerances only.")
     p.add_argument("--out-json", default=None, help="Optional path to save JSON report")
     return p.parse_args(argv)
 
@@ -104,16 +107,22 @@ SUBFLAG_CONFIGS = (
 
 @torch.no_grad()
 def velocity_rel_errors(base: torch.nn.Module, fast: torch.nn.Module, x0: torch.Tensor, steps: int,
-                        device: torch.device, use_amp: bool) -> list[float]:
-    """Relative L2 velocity error at each of the 2*steps midpoint calls, on the base trajectory."""
+                        device: torch.device, use_amp: bool, fast_amp: bool | None = None) -> list[float]:
+    """Relative L2 velocity error at each of the 2*steps midpoint calls, on the base trajectory.
+
+    ``fast_amp`` overrides autocast for the second model only (``False`` = fp32 reference,
+    used to measure the bf16-autocast noise floor of the base model itself).
+    """
     x = x0.float().clone()
     dt = 1.0 / float(steps)
     B = x.shape[0]
     errs: list[float] = []
+    amp_f = use_amp if fast_amp is None else fast_amp
 
     def _both(t, xin):
         with _amp_ctx(device, use_amp):
             vb = base(t=t, x=xin, y=None).float()
+        with _amp_ctx(device, amp_f):
             vf = fast(t=t, x=xin.clone(), y=None).float()
         errs.append(float((vf - vb).norm() / vb.norm().clamp_min(1e-12)))
         return vb
@@ -331,8 +340,22 @@ def main(argv=None):
     # ---- 0. Raw-velocity error per sub-flag (same inputs to both models) ----
     print(f"\n=== Raw-velocity relative L2 error per network call (midpoint-{args.steps}, "
           f"{args.vel_n} vols/size, tol {args.vel_rel_tol:.0e}) ===")
+    amp_on = use_amp and device.type == "cuda"
     for S in args.sizes:
         m_base = copy.deepcopy(base_model).to(device).eval()
+        # Noise floor: how far bf16 autocast alone moves the base model's velocity from fp32.
+        floor = np.zeros(2 * args.steps)
+        if amp_on:
+            for i in range(args.vel_n):
+                x0 = make_noise_and_c(S, args.seed + 100_000 + i, args.sigma_dc, device)
+                floor = np.maximum(floor, velocity_rel_errors(m_base, m_base, x0, args.steps, device,
+                                                              use_amp, fast_amp=False))
+            report["velocity"].append({"size": S, "config": "floor_bf16_vs_fp32", "status": "REF",
+                                       "worst_rel_err": float(floor.max()),
+                                       "per_call_rel_err": [float(e) for e in floor]})
+            calls = " ".join(f"{e:.1e}" for e in floor)
+            print(f"  [REF ] {S}^3 {'floor bf16 vs fp32':18s} | worst={floor.max():.2e} | per call: {calls}")
+        tol_call = np.maximum(args.vel_rel_tol, args.floor_mult * floor)
         for label, kw in SUBFLAG_CONFIGS:
             m_fast = copy.deepcopy(base_model).to(device).eval()
             m_fast, finfo = configure_unet_fast(m_fast, **kw)
@@ -345,14 +368,17 @@ def main(argv=None):
             # Windowed attention is identical to global only while the bottleneck is one window (64^3)
             windowed = ("window" in label or label == "unet_fast") and S > 64
             gated = not windowed
-            ok = worst <= args.vel_rel_tol
+            ok = bool(np.all(per_call <= tol_call))
+            ratio = float(np.max(per_call / np.maximum(floor, 1e-12))) if amp_on else float("nan")
             if gated and not ok:
                 all_pass = False
             status = ("PASS" if ok else "FAIL") if gated else "INFO (windowed>64)"
             report["velocity"].append({"size": S, "config": label, "status": status, "worst_rel_err": worst,
+                                       "worst_over_floor": ratio,
                                        "per_call_rel_err": [float(e) for e in per_call], "flags": finfo})
             calls = " ".join(f"{e:.1e}" for e in per_call)
-            print(f"  [{status}] {S}^3 {label:18s} | worst={worst:.2e} | per call: {calls}")
+            rtxt = f" | x floor {ratio:.2f}" if amp_on else ""
+            print(f"  [{status}] {S}^3 {label:18s} | worst={worst:.2e}{rtxt} | per call: {calls}")
         del m_base
 
     # ---- 1 & 2. Inference parity at 64^3 and 128^3 ----
@@ -360,6 +386,18 @@ def main(argv=None):
     for S in args.sizes:
         m_base = copy.deepcopy(base_model).to(device).eval()
         ref = run_inference_cfg(m_base, S, args.n_per_size, args, device, use_amp)
+        sign_floor = 0.0
+        if amp_on:
+            ref32 = run_inference_cfg(m_base, S, args.n_per_size, args, device, False)
+            sign_floor = float(((ref32["vols"] < 0) != (ref["vols"] < 0)).mean())
+            phi32 = float((ref32["vols"] < 0).mean())
+            report["parity"].append({"size": S, "config": "floor_bf16_vs_fp32", "status": "REF",
+                                     "sign_diff": sign_floor, "phi_fp32": phi32,
+                                     "phi_bf16": float((ref["vols"] < 0).mean())})
+            print(f"  [REF ] {S}^3 {'floor bf16 vs fp32':16s} | sign_diff={sign_floor:.2e} "
+                  f"| phi fp32 {phi32:.4f} vs bf16 {float((ref['vols'] < 0).mean()):.4f}")
+            del ref32
+        sign_tol_S = max(args.sign_tol, args.floor_mult * sign_floor)
         del m_base
 
         # Exact-equivalent fast flags (at 64^3 window_attn=8 IS identical to global;
@@ -383,7 +421,7 @@ def main(argv=None):
             phi_fast = float((out["vols"] < 0).mean())
             phi_diff = phi_fast - phi_ref
             is_gated = not (S > 64 and label == "unet_fast_win8")
-            passed = (sign_diff <= args.sign_tol) if is_gated else True
+            passed = (sign_diff <= sign_tol_S) if is_gated else True
             if is_gated and not passed:
                 all_pass = False
             status = ("PASS" if passed else "FAIL") if is_gated else "INFO (windowed>64)"
@@ -397,7 +435,7 @@ def main(argv=None):
             }
             report["parity"].append(row)
             print(
-                f"  [{status}] {S}^3 {label:16s} | sign_diff={sign_diff:.2e} (tol {args.sign_tol:.0e}) "
+                f"  [{status}] {S}^3 {label:16s} | sign_diff={sign_diff:.2e} (tol {sign_tol_S:.2e}) "
                 f"| d_phi={phi_diff:+.4f} ({phi_fast:.4f} vs {phi_ref:.4f}) "
                 f"| time {out['time_s']:.2f}s vs {ref['time_s']:.2f}s "
                 f"| peak {out['peak_alloc_gb']:.2f} GB vs {ref['peak_alloc_gb']:.2f} GB"
