@@ -16,6 +16,11 @@ Checks:
   6. Save checkpoint after N steps, run 20 more steps, resume from saved checkpoint and verify
      loss continues smoothly with finite values.
 
+Timing (printed, not gated): seconds per conditional step against an unconditional step of the
+same model (base-training step: unrolled rollout + stratified slices + D and G steps), with a
+breakdown of the conditional-only work, and the projected hours for --n-epochs epochs.
+If the conditional step is > 20% slower, the breakdown shows where the time goes.
+
 Usage (workstation):
   python tools/smoke_cond.py --ckpt outputs_bb/unet_base/cfm/p3D/export_e90/ckpt_ema.pth \
       --init-disc-ckpt outputs_bb/unet_base/cfm/p3D/ckpt_epoch_0100.pth \
@@ -70,6 +75,10 @@ def parse_args(argv=None):
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-amp", action="store_true")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--uncond-steps", type=int, default=12, help="Unconditional steps timed for comparison (0 = skip)")
+    p.add_argument("--n-epochs", type=int, default=6, help="Epochs for the projected run time")
+    p.add_argument("--steps-per-epoch", type=int, default=0,
+                   help="Steps per epoch for the projection (0 = synthetic_length // batch, as train.py)")
     return p.parse_args(argv)
 
 
@@ -97,8 +106,10 @@ def main(argv=None):
         cond=True,
         cond_finetune=True,
         run_tag="smoke_cond",
+        init_ckpt=args.ckpt or "<synthetic>",
         disable_comet=True,
     )
+    T.apply_cond_finetune_policy(targs)   # same pinned settings as train.py --cond-finetune
 
     # Build base teacher + conditional flow + EMA + critic
     flow = build_flow(input_shape, "unet_base", num_channels=48, num_res_blocks=2,
@@ -174,13 +185,23 @@ def main(argv=None):
         pids = torch.randint(0, 3, (n,), device=device)
         return imgs, pids
 
+    cuda = device.type == "cuda"
+
+    def _sync():
+        if cuda:
+            torch.cuda.synchronize(device)
+
+    timing = {"batch": [], "slices": [], "total": []}
+
     def run_one_step(step_i: int, epoch_i: int = 1):
+        _sync(); t_start = time.perf_counter()
         r_seed_imgs, r_seed_pids = fetch_reals(B)
         cb = sample_cond_batch(
             batch_size=B, input_shape=input_shape, device=device, args=targs, epoch_idx=epoch_i,
             real_planes_imgs=r_seed_imgs, real_planes_pids=r_seed_pids, cache=cache,
             base_teacher=base_teacher, sample_prior_fn=T.sample_prior_mixture,
         )
+        _sync(); t_batch = time.perf_counter()
         with autocast(device_type=device.type, dtype=torch.bfloat16 if device.type == "cuda" else torch.float32, enabled=use_amp):
             z_raw, step_vels, l_vtie = T.policy_generate_unrolled_cond(targs, flow, cb, device, base_teacher=base_teacher)
         l_given = loss_given_clamped_mse(z_raw, cb["x_known"], cb["cond_mask"], cb["cond_present"])
@@ -188,10 +209,13 @@ def main(argv=None):
         m_paste = cb["cond_mask"] * cb["cond_present"].view(B, 1, 1, 1, 1)
         z_pasted = m_paste * cb["x_known"].to(dtype=z_raw.dtype) + (1.0 - m_paste) * z_raw
 
+        _sync(); t_s0 = time.perf_counter()
         fake_s, fake_pids, _ = sample_slices_mask_aware(
             volumes=z_pasted, cond_mask=cb["cond_mask"], cond_present=cb["cond_present"],
             slices_per_sample=targs.adv_slices_per_sample, crossing_frac=0.5,
+            strategy=targs.adv_slice_strategy,
         )
+        _sync(); t_s1 = time.perf_counter()
         real_imgs, real_pids = fetch_reals(fake_s.size(0))
         d_m = T.discriminator_train_step(
             targs, disc, opt_D, scaler_D,
@@ -219,6 +243,10 @@ def main(argv=None):
         )
         disc.requires_grad_(True)
         T.update_ema(flow_ema, flow, targs.cond_ema_decay)
+        _sync(); t_end = time.perf_counter()
+        timing["batch"].append(t_batch - t_start)
+        timing["slices"].append(t_s1 - t_s0)
+        timing["total"].append(t_end - t_start)
 
         gn = {}
         for pg in opt_G.param_groups:
@@ -226,7 +254,47 @@ def main(argv=None):
             gn[pg["name"]] = math.sqrt(sq)
         return g_m, d_m, gn
 
-    cuda = device.type == "cuda"
+    def time_uncond_steps(n: int) -> float:
+        """Mean s/step of an unconditional base-training step on copies of the same model."""
+        if n <= 0:
+            return float("nan")
+        f_u = copy.deepcopy(flow)
+        d_u = copy.deepcopy(disc)
+        o_g = torch.optim.AdamW(f_u.parameters(), lr=targs.learning_rate, betas=(0.0, 0.99))
+        o_d = torch.optim.AdamW(d_u.parameters(), lr=targs.disc_learning_rate, betas=(0.0, 0.99))
+        s_g = GradScaler("cuda", enabled=use_amp)
+        s_d = GradScaler("cuda", enabled=use_amp)
+        times = []
+        for i in range(n):
+            _sync(); ts = time.perf_counter()
+            with autocast(device_type=device.type, dtype=torch.bfloat16 if cuda else torch.float32, enabled=use_amp):
+                z_t, _iv, _it, s_vels, z_i, c_f, _pm = T.policy_generate_unrolled(targs, f_u, B, input_shape, device)
+            f_s, _ft, f_p = T.sample_slices_from_volumes_multiplane(
+                targs, volumes=z_t, t_batch=torch.ones(B, device=device), device=device)
+            r_i, r_p = fetch_reals(f_s.size(0))
+            T.discriminator_train_step(
+                targs, d_u, o_d, s_d, real_clean_slices=r_i, real_clean_pids=r_p,
+                fake_terminal_slices=f_s, fake_terminal_pids=f_p,
+                real_corr_slices=None, real_corr_t=None, real_corr_pids=None,
+                fake_inter_slices=None, fake_inter_t=None, fake_inter_pids=None,
+                global_step=i, device=device)
+            d_u.requires_grad_(False)
+            T.generator_train_step(
+                targs, f_u, d_u, o_g, s_g, fake_terminal_slices=f_s, fake_terminal_pids=f_p,
+                fake_inter_slices=None, fake_inter_t=None, fake_inter_pids=None,
+                real_clean_slices=r_i, real_clean_pids=r_p, device=device, step_velocities=s_vels,
+                z_init_traj=z_i, z_terminal_traj=z_t, z_terminal_vol=z_t, c_field=c_f, global_step=i)
+            d_u.requires_grad_(True)
+            _sync(); times.append(time.perf_counter() - ts)
+        del f_u, d_u, o_g, o_d
+        if cuda:
+            torch.cuda.empty_cache()
+        warm = min(2, max(0, len(times) - 1))
+        return float(np.mean(times[warm:]))
+
+    print(f"=== Timing {args.uncond_steps} unconditional steps of the same model (reference) ===")
+    uncond_step = time_uncond_steps(args.uncond_steps)
+
     if cuda:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
@@ -256,7 +324,10 @@ def main(argv=None):
                   f"| grads(base={gn['base']:.3f}, enc={gn['encoder']:.3f}, inj={gn['injections']:.3f}, inp={gn['input_cond']:.3f}) "
                   f"| peak={pk:.2f}GB", flush=True)
 
-    step_time = (time.perf_counter() - t0) / max(1, args.steps)
+    warm = min(2, max(0, len(timing["total"]) - 1))
+    step_time = float(np.mean(timing["total"][warm:args.steps]))
+    t_batch_mean = float(np.mean(timing["batch"][warm:args.steps]))
+    t_slices_mean = float(np.mean(timing["slices"][warm:args.steps]))
     peak_gb = torch.cuda.max_memory_allocated(device) / (1024 ** 3) if cuda else 0.0
 
     # Save checkpoint at step N, run extra_steps, then resume from step N and verify continuity
@@ -308,7 +379,20 @@ def main(argv=None):
         ("save -> extra steps -> resume continues", resume_ok, f"first_step_diff={resume_diff:.2e}, resumed={resumed_losses[:3]}"),
     ]
     all_pass = True
-    print(f"\n=== Smoke summary ({step_time:.2f} s/step, est. {step_time * 833 / 3600:.2f} h/epoch at 833 steps) ===")
+    spe = int(args.steps_per_epoch) or int(targs.synthetic_length) // B
+    h_epoch = step_time * spe / 3600.0
+    print(f"\n=== Timing ===")
+    print(f"  conditional step   : {step_time:.2f} s/step "
+          f"(cond batch build {t_batch_mean:.2f} s incl. base rollouts for continuation band, "
+          f"mask-aware slicing {t_slices_mean:.3f} s)")
+    if math.isfinite(uncond_step) and uncond_step > 0:
+        ratio = step_time / uncond_step
+        print(f"  unconditional step : {uncond_step:.2f} s/step  ->  conditional is {ratio:.2f}x "
+              f"({(ratio - 1.0):+.0%})" + ("  ** > +20%: see breakdown above **" if ratio > 1.20 else ""))
+    print(f"  projection         : {spe} steps/epoch -> {h_epoch:.2f} h/epoch -> "
+          f"{h_epoch * args.n_epochs:.1f} h for {args.n_epochs} epochs "
+          f"(+ micro-benchmarks, ~1-2 min each)")
+    print(f"\n=== Smoke summary ===")
     for name, ok, det in checks:
         if not ok:
             all_pass = False

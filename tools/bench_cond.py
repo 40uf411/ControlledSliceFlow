@@ -46,10 +46,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from flow_matching.models.backbones import load_flow_from_checkpoint
-from flow_matching.models.unet import configure_unet_fast
 from generation.sample_cond import (
     TASKS,
     WARM_SEEDS_PER_SRC,
+    add_speed_args,
+    apply_speed_args,
     load_source_cubes,
     make_task_mask,
     resolve_noise_fn,
@@ -328,6 +329,44 @@ def evaluate_uncond_task(vols: np.ndarray, c_grid: np.ndarray, gt64_dir: str | P
 # =====================================================================
 # Micro-benchmark (called by train.py every 2 epochs & at end)
 # =====================================================================
+U_MICRO_N = 20
+
+
+@torch.no_grad()
+def run_uncond_micro(
+    model: torch.nn.Module,
+    gt64_dir: str | Path | None,
+    device: torch.device,
+    *,
+    use_amp: bool = True,
+    batch: int = 4,
+    steps: int = 4,
+    seed: int = 0,
+    gx_module: str | None = "generate_experiments",
+    size: int = 64,
+) -> dict:
+    """Task U on a FIXED set of 20 noise/c draws (seed + 100_000 + i, c on a fixed grid).
+
+    The draws are identical on every call, so two calls (e.g. step 0 and epoch N) are a
+    paired comparison: their S_V difference reflects the model, not sampling noise.
+    """
+    was_training = model.training
+    model.eval()
+    noise_fn, _ = resolve_noise_fn(gx_module)
+    S = int(size)
+    c_grid = np.linspace(-0.28, 0.28, U_MICRO_N, dtype=np.float32)
+    u_list = []
+    for i0 in range(0, len(c_grid), batch):
+        i1 = min(len(c_grid), i0 + batch)
+        eps = torch.cat([noise_fn((1, S, S, S), seed + 100_000 + i, device) for i in range(i0, i1)], dim=0)
+        ct = torch.from_numpy(c_grid[i0:i1]).to(device).view(-1, 1, 1, 1, 1)
+        post, _ = sample_cond_midpoint(model, eps + ct, steps=steps, device=device, use_amp=use_amp, paste_back=False)
+        u_list.append(post[:, 0].cpu().numpy())
+    if was_training:
+        model.train()
+    return evaluate_uncond_task(np.concatenate(u_list, 0), c_grid, gt64_dir=gt64_dir)["summary"]
+
+
 @torch.no_grad()
 def run_micro_benchmark(
     model: torch.nn.Module,
@@ -372,16 +411,9 @@ def run_micro_benchmark(
             sources, list(range(len(sources))), [0] * len(sources), mask_np,
         )["summary"]
 
-    # Task U: 20 fixed c values in [-0.28, +0.28]
-    c_grid = np.linspace(-0.28, 0.28, 20, dtype=np.float32)
-    u_list = []
-    for i0 in range(0, len(c_grid), batch):
-        i1 = min(len(c_grid), i0 + batch)
-        eps = torch.cat([noise_fn((1, S, S, S), seed + 100_000 + i, device) for i in range(i0, i1)], dim=0)
-        ct = torch.from_numpy(c_grid[i0:i1]).to(device).view(-1, 1, 1, 1, 1)
-        post, _ = sample_cond_midpoint(model, eps + ct, steps=steps, device=device, use_amp=use_amp, paste_back=False)
-        u_list.append(post[:, 0].cpu().numpy())
-    u_sum = evaluate_uncond_task(np.concatenate(u_list, 0), c_grid, gt64_dir=gt64_dir)["summary"]
+    # Task U: 20 fixed c values in [-0.28, +0.28] (same draws every call: paired across epochs)
+    u_sum = run_uncond_micro(model, gt64_dir, device, use_amp=use_amp, batch=batch, steps=steps,
+                             seed=seed, gx_module=gx_module, size=S)
 
     row = {
         "epoch": int(epoch),
@@ -439,7 +471,7 @@ def parse_args(argv=None):
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--gx-module", default="generate_experiments")
-    p.add_argument("--unet-fast", action="store_true")
+    add_speed_args(p)
     p.add_argument("--save-dtype", choices=["float32", "float16"], default="float32")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-amp", action="store_true")
@@ -460,8 +492,8 @@ def main(argv=None):
         info = {"weights": "synthetic", "use_cond": True}
     else:
         model, info = load_flow_from_checkpoint(a.ckpt, device=device, prefer_ema=True)
-    if a.unet_fast:
-        model, _ = configure_unet_fast(model, unet_fast=True)
+    model, speed_info = apply_speed_args(model, a)
+    print(f"Speed flags (run-time, not from checkpoint): {speed_info}")
 
     noise_fn, noise_desc = resolve_noise_fn(a.gx_module)
     model_tag = a.model_tag or f"cond_{a.run_tag}"

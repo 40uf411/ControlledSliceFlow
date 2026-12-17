@@ -47,6 +47,16 @@ ls -lh "$CKPT_E90" "$CKPT_E100" "$FULL_CKPT_DISC" "$EVAL_SOURCES"
 
 **PASS criterion:** On `feat/cond-finetune`, A100 40 GB visible, `torch.cuda.is_available() == True`, at least 15 GB free disk, all checkpoint/data paths exist.
 
+### Step 1b: Content leakage check, 2D training images vs evaluation cubes (CPU, a few minutes)
+
+`train.py` checks only that the training and evaluation folders do not overlap. This checks content: it hashes every slice of every evaluation cube (3 axes, 8 orientations, both polarities) and looks for an exact copy inside every 64x64 window of every training image.
+
+```bash
+python tools/check_leakage.py --data-root "$DATA_2D" --gt64 "$CSF_GT64" --sources "$EVAL_SOURCES"
+```
+
+**PASS criterion:** prints `PASS: no evaluation-cube slice occurs verbatim in the 2D training images`. **Do not proceed if FAIL**: it lists each training image and position that copies a test slice.
+
 ---
 
 ## Step 2: Bit-exact unconditional equivalence check (~1–2 min)
@@ -73,6 +83,7 @@ python tools/check_unet_fast.py \
 
 **Expected time:** ~10–15 min (includes 100 base + 100 fast training steps and 256³ single-pass check).  
 **PASS criterion:**
+- Raw-velocity section: every sub-flag (`gn_bf16`, `sdpa`, `inplace_silu`, `nonreentrant_ckpt`, `window_attn_8`, `cast_after_out`, `unet_fast`) shows `PASS` (worst per-call relative L2 velocity error `<= 1e-2`) at 64³ and 128³; windowed configs at 128³ are `INFO` only. Read the per-call numbers too: an error that grows call after call is a problem even under the tolerance.
 - `64^3 unet_fast`: `sign_diff <= 1.00e-03`, `d_phi` near `0.0000`.
 - `128^3 unet_fast_global`: `sign_diff <= 1.00e-03`.
 - Training benchmark: `non_finite=0`, similar losses/grad norms, lower peak VRAM and equal or faster step time.
@@ -82,6 +93,8 @@ Set the flag for Steps 5–8 based on the result:
 ```bash
 export UNET_FAST_FLAG="--unet-fast"   # set to "" if Step 3 fails
 ```
+
+**Speed flags are a run-time choice.** A checkpoint records the flags it was trained with (in `args`) but they are never re-applied when it is loaded. Every script takes its own flags: `--unet-fast` is bf16 GroupNorm, SDPA, in-place SiLU, non-reentrant checkpointing and 8³ windowed attention. At 64³ windowed attention is identical to global attention; at 128³/256³ it is not. Use `--unet-window-attn 0` for global attention (the model as trained). The bf16 output conv (`--unet-cast-after-out`) is inference-only (`generation/sample_cond.py`, `tools/bench_cond.py`), meant for 256³ memory.
 
 ---
 
@@ -133,7 +146,7 @@ python tools/smoke_cond.py \
     $UNET_FAST_FLAG
 ```
 
-**Expected time:** ~10–12 min (~5–6 s/step at batch 6).  
+**Expected time:** ~12–14 min (~5–6 s/step at batch 6, plus 12 timed unconditional steps).  
 **PASS criterion:** Prints `OVERALL: PASS`:
 - `non_finite=0` across all losses and gradients;
 - every param group (`base`, `encoder`, `injections`, `input_cond`) receives non-zero finite gradients;
@@ -142,9 +155,9 @@ python tools/smoke_cond.py \
 - `loss_vel_tie < 0.25`;
 - save → 20 extra steps → resume continues smoothly (`first_step_diff` near `0`).
 
-**Check epoch budget from the smoke summary line** (`est. X.XX h/epoch at 833 steps`):
-- If `<= 1.65 h/epoch` → run `N_EPOCHS=6` (~9.5–10 h total).
-- If `> 1.65 h/epoch` → set `N_EPOCHS=5` (~8.5–9.5 h total).
+**Read the `=== Timing ===` block:**
+- `conditional step` vs `unconditional step`: if the conditional step is more than ~20% slower, the line is flagged and the breakdown (conditional batch build incl. base-model rollouts for the continuation band, mask-aware slicing) shows where the time goes.
+- `projection`: steps per epoch (5000 // 6 = 833), hours per epoch, and hours for 6 epochs. If `<= 1.65 h/epoch` → `N_EPOCHS=6` (~9.5–10 h); if more → `N_EPOCHS=5`.
 
 ---
 
@@ -212,8 +225,11 @@ python train.py \
    - `[cond] Data disjointness check PASS: ...`
    - `[cond] Loaded base checkpoint; 41 new conditioning parameters left at init ...`
    - `[cond] Loaded critic state from ...`
+   - `[cond] Settings match the base run saved in ...` (if it prints `WARNING: settings differ`, stop and check each listed key: the fine-tune should run under the base run's prior, rollout and critic settings)
    - `[cond] Optimizer G param groups: base=...M (lr=3.75e-05, wd=0.01), encoder=0.258M (lr=1.50e-04, wd=0.0), injections=0.333M (lr=1.50e-04, wd=0.0), input_cond=0.003M (lr=1.50e-04, wd=0.0)`
    - `[cond] LR schedule: cosine over 6 epochs (... steps, warmup 100 steps)`
+   - `[cond] Step-0 U baseline: S_V=... (real 0.2828, +x.x%), gain=...` (about 1 min; cached in `bench_baseline.json` so a resume compares against the same numbers)
+   - `lambda_div` is 0 for the fine-tune (forced, with a message, if set higher); `dc_anchor` stays on.
 2. **Every 50 steps (`[step 50]`, `[step 100]`, ..., `[step 300]`):**
    - `peak`: steady below `30–34 GB` (no monotonic climb).
    - `D`: roughly `0.6–1.5` (healthy equilibrium; NOT collapsing to `< 0.02`).
@@ -224,8 +240,8 @@ python train.py \
 3. **At epoch 2, 4, 6 (`[bench e02]`, `[bench e04]`, `[bench e06]` + `$OUT_DIR/$RUN_TAG/cfm/p3D/bench.csv`):**
    - `T1z_cont_d1` climbing toward `> 0.50`;
    - `T2_cont_d1 / d2 / d4` climbing past D-Flow (`0.74 / 0.70 / 0.56`);
-   - `U_SV` staying within `±3%` of `real_SV` (`0.2828`) and `U_gain >= 0.90`.
-   - Early stop triggers automatically if copying (`T2_repr > 0.75` & `T2_cont_d1 < 0.25` twice in a row), `U_SV` drifts `> 10%`, or `U_gain < 0.70`.
+   - `U S_V moved x.x% of real from step 0`: small, well under the 5% limit; `U_gain >= 0.90`.
+   - Early stop triggers automatically if copying (`T2_repr > 0.75` & `T2_cont_d1 < 0.25` twice in a row), if unconditional `S_V` moves more than 5% of real `S_V` from its step-0 value (`--cond-stop-sv-points`, paired: the same 20 noise/c draws at step 0 and at every check), or if `U_gain < 0.70` (`--cond-stop-min-gain`). The rule is relative to the starting checkpoint, so E100 (+8.86% at the start) is usable as a fallback.
 
 ---
 
@@ -247,6 +263,8 @@ python tools/bench_cond.py \
     --batch 4 \
     $UNET_FAST_FLAG
 ```
+
+Starting noise is identical to `generate_baseline.py` / D-Flow (`bl_inpaint_real_*`): seed `seed + 200_000 + (source * 5 + s)`, drawn with a generator on the GPU (`generate_experiments.noise`, or the built-in copy of it if that module is not on `PYTHONPATH`). This pairs with the baseline sets made with 5 seeds per source (the default).
 
 **Expected time:** ~5–8 min (320 total `64^3` volumes at ~0.3 s/vol + Minkowski metrics).  
 **PASS / Gate criteria (from 11 Dec design):**

@@ -26,7 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.amp import autocast
 
-from .discriminator import extract_oriented_slices
+from .discriminator import create_balanced_slice_indices, extract_oriented_slices
 from .training_utils import assign_pairs, reflow_t_sample
 
 
@@ -391,9 +391,12 @@ def sample_slices_mask_aware(
     slices_per_sample: int = 12,
     crossing_frac: float = 0.5,
     return_join_masks: bool = False,
+    strategy: str = "stratified",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Extract 2D slices for the critic:
-      - Unconditioned samples: standard stratified multi-plane sampling (4 per plane).
+      - Unconditioned samples: the SAME per-plane index picks as base training
+        (``create_balanced_slice_indices`` with ``strategy`` = args.adv_slice_strategy,
+        slices_per_sample // 3 per plane), so the critic sees unconditional volumes as before.
       - Conditioned samples:
           * NEVER sample a slice lying wholly inside the given region (unk_frac < 0.01);
           * ~crossing_frac (50%) of slices cut across the given region (known_frac > 0 and unk_frac >= 0.05);
@@ -430,7 +433,10 @@ def sample_slices_mask_aware(
 
         if not is_cond:
             for ax, length in ((0, D), (1, H), (2, W)):
-                idxs = torch.randperm(length, device=device)[:k_per_plane].tolist()
+                idxs = create_balanced_slice_indices(
+                    batch_size=1, slices_per_sample=k_per_plane, max_slice_idx=length,
+                    device=torch.device("cpu"), strategy=strategy,
+                )[0].tolist()
                 for idx in idxs:
                     all_slices.append(_slice_3d(v, ax, idx))
                     all_pids.append(ax)
@@ -443,11 +449,10 @@ def sample_slices_mask_aware(
         pure_unk_by_ax: dict[int, list[int]] = {0: [], 1: [], 2: []}
         for ax, length in ((0, D), (1, H), (2, W)):
             reduce_axes = tuple(i for i in range(3) if i != ax)
-            kfrac = m.mean(dim=reduce_axes)   # [length]
-            ufrac = 1.0 - kfrac
+            kfrac = m.float().mean(dim=reduce_axes).cpu().tolist()   # [length], one GPU->CPU copy
             for idx in range(length):
-                uf = float(ufrac[idx].item())
-                kf = float(kfrac[idx].item())
+                kf = float(kfrac[idx])
+                uf = 1.0 - kf
                 if uf < 0.01:
                     # Wholly inside given region -> NEVER sample as fake!
                     continue

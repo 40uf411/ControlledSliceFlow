@@ -507,22 +507,31 @@ def configure_unet_fast(
     cast_after_out: bool = False,
     inplace_silu: bool = False,
     nonreentrant_ckpt: bool = False,
-    window_attn: int = 0,
+    window_attn: int = -1,
     compile_model: bool = False,
 ) -> tuple[nn.Module, dict]:
-    """Apply U-Net memory and speed flags. All defaults are False/0 (exact legacy behaviour).
+    """Apply U-Net memory and speed flags. All defaults are off (exact legacy behaviour).
 
-    ``unet_fast=True`` enables items 1-6: bf16 GroupNorm, SDPA attention, cast after
-    ``self.out``, inplace SiLU + eager skip, non-reentrant checkpointing, and 8^3
-    windowed bottleneck attention (unless ``window_attn`` is explicitly set).
-    ``compile_model`` stays independent and off unless explicitly requested.
+    ``unet_fast=True`` enables: bf16 GroupNorm, SDPA attention, inplace SiLU + eager skip,
+    non-reentrant checkpointing, and 8^3 windowed bottleneck attention.
+
+    ``window_attn``: -1 = default (8 under ``unet_fast``, else global), 0 = global
+    attention (always honoured, also under ``unet_fast``), >0 = that window size.
+
+    ``cast_after_out`` (final GroupNorm/SiLU/conv in the activation dtype) is NOT part of
+    ``unet_fast``: it is an inference-only option to save the fp32 copy of the last
+    feature map at 256^3. ``compile_model`` is independent and off unless requested.
+
+    Speed flags are a run-time choice: they are never stored in or re-applied from a
+    checkpoint. Call this explicitly after building or loading a model.
     """
     use_gn = bool(unet_fast or gn_bf16)
     use_sdpa = bool(unet_fast or sdpa)
-    use_cast = bool(unet_fast or cast_after_out)
+    use_cast = bool(cast_after_out)
     use_silu = bool(unet_fast or inplace_silu)
     use_nr = bool(unet_fast or nonreentrant_ckpt)
-    win = int(window_attn) if int(window_attn) > 0 else (8 if unet_fast else 0)
+    w_req = int(window_attn)
+    win = w_req if w_req >= 0 else (8 if unet_fast else 0)
 
     info = {
         "gn_bf16": set_bf16_groupnorm(model, use_gn) if use_gn else 0,
@@ -1133,10 +1142,6 @@ class EncoderUNetModel(nn.Module):
         self.num_heads = num_heads
         self.num_head_channels = num_head_channels
         self.num_heads_upsample = num_heads_upsample
-        self.cast_after_out = False
-        self.use_cond = bool(use_cond)
-        self.cond_channels = tuple(int(c) for c in cond_channels)
-        self.cond_mode = str(cond_mode)
 
         time_embed_dim = model_channels * 4
         self.time_embed = nn.Sequential(
@@ -1149,8 +1154,6 @@ class EncoderUNetModel(nn.Module):
         self.input_blocks = nn.ModuleList([TimestepEmbedSequential(conv_nd(dims, in_channels, ch, 3, padding=1))])
         self._feature_size = ch
         input_block_chans = [ch]
-        self._enc_inject_blocks: dict[int, int] = {}
-        self._enc_level_chans: list[int] = []
         ds = 1
         for level, mult in enumerate(channel_mult):
             for _ in range(num_res_blocks):
@@ -1179,9 +1182,6 @@ class EncoderUNetModel(nn.Module):
                 self.input_blocks.append(TimestepEmbedSequential(*layers))
                 self._feature_size += ch
                 input_block_chans.append(ch)
-            # Record last ResBlock index at this encoder scale (4 points: one per resolution)
-            self._enc_inject_blocks[len(self.input_blocks) - 1] = level
-            self._enc_level_chans.append(ch)
             if level != len(channel_mult) - 1:
                 out_ch = ch
                 self.input_blocks.append(

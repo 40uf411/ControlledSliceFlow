@@ -2,6 +2,10 @@
 """Part A verification: U-Net memory and speed flags (--unet-fast).
 
 Checks on a base checkpoint (or synthetic weights with --synthetic):
+  0. Raw-velocity error per sub-flag: for EACH flag alone (and --unet-fast together), the
+     relative L2 error ||v_fast - v_base|| / ||v_base|| at every network call of the
+     midpoint sampler, both models evaluated on the SAME inputs (the base trajectory).
+     PASS if the worst call is <= --vel-rel-tol. (Sign agreement alone hides velocity error.)
   1. Inference parity at 64^3 (base vs --unet-fast incl. 8^3 windowed attention):
      sign-flip rate (PASS <= 1e-3), porosity diff, max abs diff, time, peak VRAM.
   2. Inference parity at 128^3 (base vs fast-global: PASS <= 1e-3; also reports
@@ -57,6 +61,9 @@ def parse_args(argv=None):
     p.add_argument("--data-root", default=None, help="Optional real 2D slice dataset root for training bench")
     p.add_argument("--compile", action="store_true", help="Also enable torch.compile(mode='default')")
     p.add_argument("--sign-tol", type=float, default=1e-3, help="PASS threshold on sign-flip fraction")
+    p.add_argument("--vel-rel-tol", type=float, default=1e-2,
+                   help="PASS threshold on the worst per-call relative L2 velocity error (per sub-flag)")
+    p.add_argument("--vel-n", type=int, default=2, help="Volumes per size for the velocity-error check")
     p.add_argument("--out-json", default=None, help="Optional path to save JSON report")
     return p.parse_args(argv)
 
@@ -84,6 +91,43 @@ def sample_midpoint(model: torch.nn.Module, x0: torch.Tensor, steps: int, device
     return x
 
 
+SUBFLAG_CONFIGS = (
+    ("gn_bf16", dict(gn_bf16=True)),
+    ("sdpa", dict(sdpa=True)),
+    ("inplace_silu", dict(inplace_silu=True)),
+    ("nonreentrant_ckpt", dict(nonreentrant_ckpt=True)),
+    ("window_attn_8", dict(window_attn=8)),
+    ("cast_after_out", dict(cast_after_out=True)),      # inference-only option, not in --unet-fast
+    ("unet_fast", dict(unet_fast=True)),
+)
+
+
+@torch.no_grad()
+def velocity_rel_errors(base: torch.nn.Module, fast: torch.nn.Module, x0: torch.Tensor, steps: int,
+                        device: torch.device, use_amp: bool) -> list[float]:
+    """Relative L2 velocity error at each of the 2*steps midpoint calls, on the base trajectory."""
+    x = x0.float().clone()
+    dt = 1.0 / float(steps)
+    B = x.shape[0]
+    errs: list[float] = []
+
+    def _both(t, xin):
+        with _amp_ctx(device, use_amp):
+            vb = base(t=t, x=xin, y=None).float()
+            vf = fast(t=t, x=xin.clone(), y=None).float()
+        errs.append(float((vf - vb).norm() / vb.norm().clamp_min(1e-12)))
+        return vb
+
+    for k in range(steps):
+        t = torch.full((B,), k * dt, device=device, dtype=torch.float32)
+        v1 = _both(t, x)
+        xm = x + 0.5 * dt * v1
+        tm = torch.full((B,), (k + 0.5) * dt, device=device, dtype=torch.float32)
+        v2 = _both(tm, xm)
+        x = x + dt * v2
+    return errs
+
+
 def make_noise_and_c(S: int, seed: int, sigma_dc: float, device: torch.device) -> torch.Tensor:
     g = torch.Generator(device="cpu").manual_seed(seed)
     eps = torch.randn((1, 1, S, S, S), generator=g, dtype=torch.float32)
@@ -95,6 +139,12 @@ def load_base(args, device: torch.device, size: int = 64):
     if args.synthetic or not args.ckpt:
         torch.manual_seed(0)
         model = build_flow((1, size, size, size), "unet_base", num_channels=48, num_res_blocks=2, use_checkpoint=False)
+        # Zero-initialised layers (output conv, residual out-convs, attention proj_out) would make
+        # the velocity identically 0 and every comparison trivially equal: randomise them.
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if p.dim() > 1 and float(p.abs().max()) == 0.0:
+                    p.normal_(0.0, 0.05)
         return model.to(device).eval(), {"weights": "synthetic"}
     model, info = load_flow_from_checkpoint(args.ckpt, device=device, prefer_ema=True)
     return model, info
@@ -276,6 +326,34 @@ def main(argv=None):
     base_sd = copy.deepcopy(base_model.state_dict())
     report = {"device": str(device), "ckpt": args.ckpt or "synthetic", "info": info, "parity": [], "size_256": None, "train": {}}
     all_pass = True
+    report["velocity"] = []
+
+    # ---- 0. Raw-velocity error per sub-flag (same inputs to both models) ----
+    print(f"\n=== Raw-velocity relative L2 error per network call (midpoint-{args.steps}, "
+          f"{args.vel_n} vols/size, tol {args.vel_rel_tol:.0e}) ===")
+    for S in args.sizes:
+        m_base = copy.deepcopy(base_model).to(device).eval()
+        for label, kw in SUBFLAG_CONFIGS:
+            m_fast = copy.deepcopy(base_model).to(device).eval()
+            m_fast, finfo = configure_unet_fast(m_fast, **kw)
+            per_call = np.zeros(2 * args.steps)
+            for i in range(args.vel_n):
+                x0 = make_noise_and_c(S, args.seed + 100_000 + i, args.sigma_dc, device)
+                per_call = np.maximum(per_call, velocity_rel_errors(m_base, m_fast, x0, args.steps, device, use_amp))
+            del m_fast
+            worst = float(per_call.max())
+            # Windowed attention is identical to global only while the bottleneck is one window (64^3)
+            windowed = ("window" in label or label == "unet_fast") and S > 64
+            gated = not windowed
+            ok = worst <= args.vel_rel_tol
+            if gated and not ok:
+                all_pass = False
+            status = ("PASS" if ok else "FAIL") if gated else "INFO (windowed>64)"
+            report["velocity"].append({"size": S, "config": label, "status": status, "worst_rel_err": worst,
+                                       "per_call_rel_err": [float(e) for e in per_call], "flags": finfo})
+            calls = " ".join(f"{e:.1e}" for e in per_call)
+            print(f"  [{status}] {S}^3 {label:18s} | worst={worst:.2e} | per call: {calls}")
+        del m_base
 
     # ---- 1 & 2. Inference parity at 64^3 and 128^3 ----
     print("\n=== Inference parity (midpoint-{}, {} vols/size) ===".format(args.steps, args.n_per_size))
@@ -289,9 +367,7 @@ def main(argv=None):
         cfgs_to_run = [("unet_fast", dict(unet_fast=True, compile_model=args.compile))]
         if S > 64:
             cfgs_to_run = [
-                ("unet_fast_global", dict(gn_bf16=True, sdpa=True, cast_after_out=True,
-                                          inplace_silu=True, nonreentrant_ckpt=True, window_attn=0,
-                                          compile_model=args.compile)),
+                ("unet_fast_global", dict(unet_fast=True, window_attn=0, compile_model=args.compile)),
                 ("unet_fast_win8", dict(unet_fast=True, compile_model=args.compile)),
             ]
 

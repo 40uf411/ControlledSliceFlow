@@ -229,13 +229,14 @@ class ScriptArguments:
     unet_use_checkpoint: bool = True # gradient checkpointing to fit memory
 
     # ---- U-Net memory & speed optimisations (Part A; all default off = exact legacy) ----
-    unet_fast: bool = False               # master switch for items 1-6 below (not compile)
+    # Run-time choices only: never re-applied from a checkpoint when it is loaded later.
+    # (The bf16 output-conv option is inference-only: see generation/sample_cond.py.)
+    unet_fast: bool = False               # master switch for the flags below (not compile)
     unet_gn_bf16: bool = False            # GroupNorm in bf16 (autocast off inside call)
     unet_sdpa: bool = False               # F.scaled_dot_product_attention (no [T,T] matrix)
-    unet_cast_after_out: bool = False     # move .type(x.dtype) after self.out
     unet_inplace_silu: bool = False       # inplace SiLU after norm + eager skip before out_layers
     unet_nonreentrant_ckpt: bool = False  # torch.utils.checkpoint(..., use_reentrant=False)
-    unet_window_attn: int = 0             # >0: w^3 windowed bottleneck attention (8 = exact at 64^3)
+    unet_window_attn: int = -1            # -1 default (8 under --unet-fast, else global); 0 global; >0 w^3 windows
     unet_compile: bool = False            # optional torch.compile(mode="default")
 
     # ---- Backbone study (flow_matching/models/backbones.py) ----
@@ -421,6 +422,8 @@ class ScriptArguments:
     cond_reflow_teacher: str = "unroll"  # "unroll" (8 Euler steps) | "midpoint8"
     log_every: int = 50                # console log cadence during conditional fine-tune
     bench_every: int = 2               # micro-benchmark cadence (epochs) during conditional fine-tune
+    cond_stop_sv_points: float = 0.05  # early stop if uncond S_V moves > this (fraction of real S_V) from its step-0 value
+    cond_stop_min_gain: float = 0.70   # early stop if uncond gain falls below this
     eval_sources: str | None = None    # path to real source.npy for micro-benchmark (eval only)
     eval_gt64: str | None = None       # path to CSF_GT64 folder for micro-benchmark (eval only)
     disable_comet: bool = False        # offline/smoke test switch to disable Comet logging
@@ -490,7 +493,12 @@ def _load_checkpoint_maybe(
     scheduler_G=None,
     scheduler_D=None,
     restore_rng: bool = False,
+    load_info: dict | None = None,
 ) -> tuple[int, int]:
+    """Load a checkpoint into model/EMA/critic/optimizers. Every part that fails to load is
+    reported with a WARNING (a resume must never degrade silently). ``load_info`` (if given)
+    receives which optional states were restored, e.g. ``load_info["scheduler_restored"]``."""
+    info = load_info if load_info is not None else {}
     obj = torch.load(ckpt_path, map_location=device, weights_only=False)
     if isinstance(obj, dict) and ("model_state_dict" in obj or "state_dict" in obj):
         sd = obj.get("model_state_dict", obj.get("state_dict"))
@@ -501,42 +509,37 @@ def _load_checkpoint_maybe(
             ema_sd = obj.get("ema_state_dict", sd)
             try:
                 load_base_into_cond_model(flow_ema, ema_sd, verbose=False)
-            except Exception:
-                load_base_into_cond_model(flow_ema, sd, verbose=False)
-        if optimizer_G is not None:
-            key = "optimizer_G_state_dict" if "optimizer_G_state_dict" in obj else "optimizer_state_dict"
-            if key in obj:
-                try:
-                    optimizer_G.load_state_dict(obj[key])
-                except Exception as e:
-                    print(f"WARNING: G optimizer load failed ({e})")
-        if optimizer_D is not None and "optimizer_D_state_dict" in obj:
-            try:
-                optimizer_D.load_state_dict(obj["optimizer_D_state_dict"])
             except Exception as e:
-                print(f"WARNING: D optimizer load failed ({e})")
-        if scaler_G is not None and "scaler_G_state_dict" in obj:
+                print(f"WARNING: EMA state load failed ({e}); EMA re-initialised from model weights")
+                load_base_into_cond_model(flow_ema, sd, verbose=False)
+
+        def _load_opt(name, target, key):
+            if target is None:
+                return
+            if key not in obj:
+                print(f"WARNING: {name} state not in checkpoint; it starts fresh")
+                info[f"{name}_restored"] = False
+                return
             try:
-                scaler_G.load_state_dict(obj["scaler_G_state_dict"])
-            except Exception:
-                pass
-        if scaler_D is not None and "scaler_D_state_dict" in obj:
-            try:
-                scaler_D.load_state_dict(obj["scaler_D_state_dict"])
-            except Exception:
-                pass
-        if scheduler_G is not None and "scheduler_G_state_dict" in obj:
-            try:
-                scheduler_G.load_state_dict(obj["scheduler_G_state_dict"])
-            except Exception:
-                pass
-        if scheduler_D is not None and "scheduler_D_state_dict" in obj:
-            try:
-                scheduler_D.load_state_dict(obj["scheduler_D_state_dict"])
-            except Exception:
-                pass
-        if restore_rng and "rng_state" in obj:
-            _restore_rng_state(obj["rng_state"], device)
+                target.load_state_dict(obj[key])
+                info[f"{name}_restored"] = True
+            except Exception as e:
+                print(f"WARNING: {name} state load failed ({e}); it starts fresh")
+                info[f"{name}_restored"] = False
+
+        _load_opt("optimizer_G", optimizer_G,
+                  "optimizer_G_state_dict" if "optimizer_G_state_dict" in obj else "optimizer_state_dict")
+        _load_opt("optimizer_D", optimizer_D, "optimizer_D_state_dict")
+        _load_opt("scaler_G", scaler_G, "scaler_G_state_dict")
+        _load_opt("scaler_D", scaler_D, "scaler_D_state_dict")
+        _load_opt("scheduler_G", scheduler_G, "scheduler_G_state_dict")
+        _load_opt("scheduler_D", scheduler_D, "scheduler_D_state_dict")
+        info["scheduler_restored"] = bool(info.get("scheduler_G_restored", False))
+        if restore_rng:
+            if "rng_state" in obj:
+                _restore_rng_state(obj["rng_state"], device)
+            else:
+                print("WARNING: rng_state not in checkpoint; RNG streams not restored")
         return int(obj.get("epoch", 0)), int(obj.get("global_step", 0))
     load_base_into_cond_model(model, obj, verbose=True)
     if flow_ema is not None:
@@ -2468,14 +2471,99 @@ class _NoOpExperiment:
     def log_metric(self, *a, **kw): pass
 
 
+def apply_cond_finetune_policy(args) -> None:
+    """Validate and pin the settings a conditional fine-tune (--cond-finetune) depends on.
+
+    Shared by train() and tools/smoke_cond.py so both run the same configuration.
+    """
+    args.cond = True
+    if args.lambda_adv_inter <= 0.0:
+        args.loss_frac = 0.0
+    if not args.run_tag:
+        raise ValueError("--cond-finetune requires a non-empty --run-tag so the base run is never overwritten")
+    if not args.init_ckpt:
+        raise ValueError(
+            "--cond-finetune requires --init-ckpt: without it the model starts from random weights and the "
+            "velocity tie and continuation band (which need the frozen base model) are silently disabled"
+        )
+    if float(args.lambda_div) > 0.0:
+        # Diversity is a batch statistic over unconditioned samples only (2 per batch here),
+        # which is mostly noise. The velocity tie to the frozen base guards unconditional output.
+        print(f"[cond] lambda_div={args.lambda_div} forced to 0.0 for the conditional fine-tune "
+              f"(batch spread from {args.cond_uncond_per_batch} volumes is noise); dc_anchor kept")
+        args.lambda_div = 0.0
+
+
+def _base_sd_from_obj(obj) -> dict:
+    """State dict of the base generator from a full checkpoint (EMA preferred) or a bare export."""
+    if isinstance(obj, dict) and any(k in obj for k in ("ema_state_dict", "model_state_dict", "state_dict")):
+        return obj.get("ema_state_dict") or obj.get("model_state_dict") or obj.get("state_dict")
+    return obj
+
+
+def build_base_teacher(args, input_shape, base_sd: dict, device: torch.device) -> torch.nn.Module:
+    """Frozen, unconditional copy of the base checkpoint (velocity tie, continuation band, U baseline).
+
+    Gets the current run's speed flags so it runs like the model it is compared against.
+    """
+    t_args = copy.copy(args)
+    t_args.cond = False
+    t_args.cond_finetune = False
+    teacher = build_flow_from_args(t_args, input_shape, use_checkpoint=False).to(device)
+    cond_prefixes = ("cond_input_conv.", "cond_encoder.", "cond_inject_enc.", "cond_inject_mid.", "cond_inject_dec.")
+    n_cond = sum(1 for k in base_sd if k.startswith(cond_prefixes))
+    if n_cond:
+        # A conditional checkpoint (e.g. --init-ckpt of a fine-tuned run for --cond-reflow): its
+        # unconditional path never touches the cond_* weights, so dropping them is exact.
+        base_sd = {k: v for k, v in base_sd.items() if not k.startswith(cond_prefixes)}
+        print(f"[cond] Teacher built from a conditional checkpoint: {n_cond} cond_* keys dropped (unconditional path)")
+    teacher.load_state_dict(base_sd, strict=True)
+    teacher, _ = apply_unet_fast_from_args(teacher, args, allow_compile=False)
+    teacher.requires_grad_(False)
+    teacher.eval()
+    return teacher
+
+
+# Settings that define the base model's training distribution. A fine-tune that differs on
+# any of these trains under a different prior, rollout or critic setup than the base saw.
+_BASE_MATCH_KEYS = (
+    "sigma_dc", "spatial_dc", "dc_anchor_pool", "dc_anchor_mode", "dc_anchor_target",
+    "unroll_steps", "unroll_dt", "adv_slices_per_sample", "adv_slice_strategy",
+    "volume_size", "crop_size", "image_size", "gan_loss", "unet_num_channels", "unet_num_res_blocks",
+)
+
+
+def warn_base_args_mismatch(args, *ckpt_paths) -> None:
+    """Warn (never fail) where this run's settings differ from the base run's saved args."""
+    for p in ckpt_paths:
+        if not p:
+            continue
+        try:
+            obj = torch.load(Path(p), map_location="cpu", weights_only=False)
+        except Exception as e:
+            print(f"[cond] WARNING: could not read {p} to compare settings ({e})")
+            continue
+        saved = obj.get("args") if isinstance(obj, dict) else None
+        if saved is None:
+            continue
+        if not isinstance(saved, dict):
+            saved = vars(saved)
+        diffs = [(k, saved[k], getattr(args, k)) for k in _BASE_MATCH_KEYS
+                 if k in saved and hasattr(args, k) and saved[k] != getattr(args, k)]
+        if diffs:
+            print(f"[cond] WARNING: settings differ from the base run saved in {p}:")
+            for k, old, new in diffs:
+                print(f"         {k}: base={old!r}  this run={new!r}")
+        else:
+            print(f"[cond] Settings match the base run saved in {p} ({len(_BASE_MATCH_KEYS)} keys checked)")
+        return
+    print("[cond] NOTE: no saved base-run args found to compare settings against")
+
+
 def train(args: ScriptArguments):
     is_cond_ft = bool(getattr(args, "cond_finetune", False))
     if is_cond_ft:
-        args.cond = True
-        if args.lambda_adv_inter <= 0.0:
-            args.loss_frac = 0.0
-        if not args.run_tag:
-            raise ValueError("--cond-finetune requires a non-empty --run-tag so the base run is never overwritten")
+        apply_cond_finetune_policy(args)
 
     if bool(getattr(args, "disable_comet", False)):
         experiment = _NoOpExperiment()
@@ -2550,9 +2638,9 @@ def train(args: ScriptArguments):
         raise ValueError(f"backbone={args.backbone!r}; choose from {BACKBONES}")
     flow = build_flow_from_args(args, input_shape, use_checkpoint=args.unet_use_checkpoint).to(device)
     flow_fast_info = {}
-    if (args.unet_fast or args.unet_gn_bf16 or args.unet_sdpa or args.unet_cast_after_out
+    if (args.unet_fast or args.unet_gn_bf16 or args.unet_sdpa
             or args.unet_inplace_silu or args.unet_nonreentrant_ckpt
-            or args.unet_window_attn > 0 or args.unet_compile):
+            or args.unet_window_attn >= 0):
         flow, flow_fast_info = apply_unet_fast_from_args(flow, args, allow_compile=False)
         print(f"U-Net fast flags active: {flow_fast_info}")
     write_backbone_json(output_dir / "backbone.json", args, input_shape)
@@ -2601,13 +2689,9 @@ def train(args: ScriptArguments):
         if not init_p.exists():
             raise FileNotFoundError(f"--init-ckpt not found: {init_p}")
         obj = torch.load(init_p, map_location=device, weights_only=False)
-        if isinstance(obj, dict) and any(k in obj for k in ("ema_state_dict", "model_state_dict", "state_dict")):
-            # Prefer EMA weights when starting from an export or full ckpt; fallback to model_state_dict
-            base_sd = obj.get("ema_state_dict") or obj.get("model_state_dict") or obj.get("state_dict")
-            disc_sd = obj.get("disc_state_dict")
-        else:
-            base_sd = obj
-            disc_sd = None
+        # Prefer EMA weights when starting from an export or full ckpt; fallback to model_state_dict
+        base_sd = _base_sd_from_obj(obj)
+        disc_sd = obj.get("disc_state_dict") if isinstance(obj, dict) else None
         load_base_into_cond_model(_unwrap_model(flow), base_sd, verbose=True)
         load_base_into_cond_model(flow_ema, base_sd, verbose=False)
         if disc_sd is None and args.init_disc_ckpt:
@@ -2621,14 +2705,9 @@ def train(args: ScriptArguments):
 
         if is_cond_ft:
             # Frozen base teacher (plain unconditional copy) for velocity tie & continuation band
-            t_args = copy.copy(args)
-            t_args.cond = False
-            t_args.cond_finetune = False
-            base_teacher = build_flow_from_args(t_args, input_shape, use_checkpoint=False).to(device)
-            base_teacher.load_state_dict(base_sd, strict=True)
-            base_teacher.requires_grad_(False)
-            base_teacher.eval()
+            base_teacher = build_base_teacher(args, input_shape, base_sd, device)
             print(f"[cond] Initialised frozen base_teacher from {init_p}")
+            warn_base_args_mismatch(args, args.init_ckpt, args.init_disc_ckpt)
 
     # Build optimizer (differential LRs and zero weight decay on cond modules during fine-tune)
     if is_cond_ft:
@@ -2817,29 +2896,26 @@ def train(args: ScriptArguments):
             print("Resume requested but no checkpoint found in output_dir.")
         else:
             resumed_existing = True
+            resume_info: dict = {}
             start_epoch, global_step = _load_checkpoint_maybe(
                 resume_path, _unwrap_model(flow), device, optimizer_G, disc, optimizer_D, flow_ema,
                 scaler_G=scaler_G, scaler_D=scaler_D, scheduler_G=scheduler_G, scheduler_D=scheduler_D,
-                restore_rng=is_cond_ft,
+                restore_rng=is_cond_ft, load_info=resume_info,
             )
             print(f"Resumed from {resume_path} | epoch={start_epoch}, step={global_step}")
-            # Fast-forward schedulers only if checkpoint did not carry scheduler state
-            ck_probe = torch.load(resume_path, map_location="cpu", weights_only=False)
-            if not (isinstance(ck_probe, dict) and "scheduler_G_state_dict" in ck_probe):
-                n_sched = _adversarial_epochs_completed(args, start_epoch) * steps_per_epoch
-                for sched in [scheduler_G, scheduler_D]:
-                    if sched:
-                        for _ in range(n_sched):
-                            sched.step()
+            # Fast-forward each scheduler whose state was not restored from the checkpoint
+            n_sched = _adversarial_epochs_completed(args, start_epoch) * steps_per_epoch
+            for name, sched in (("scheduler_G", scheduler_G), ("scheduler_D", scheduler_D)):
+                if sched and not resume_info.get(f"{name}_restored", False):
+                    print(f"  {name}: fast-forwarding {n_sched} steps (state not restored)")
+                    for _ in range(n_sched):
+                        sched.step()
             # Ensure frozen base_teacher is still built on resume during --cond-finetune
             if is_cond_ft and args.init_ckpt:
-                t_args = copy.copy(args); t_args.cond = False; t_args.cond_finetune = False
                 obj_b = torch.load(Path(args.init_ckpt), map_location=device, weights_only=False)
-                base_sd = (obj_b.get("ema_state_dict") or obj_b.get("model_state_dict") or obj_b.get("state_dict")) if isinstance(obj_b, dict) and any(k in obj_b for k in ("ema_state_dict", "model_state_dict", "state_dict")) else obj_b
-                base_teacher = build_flow_from_args(t_args, input_shape, use_checkpoint=False).to(device)
-                base_teacher.load_state_dict(base_sd, strict=True)
-                base_teacher.requires_grad_(False)
-                base_teacher.eval()
+                base_teacher = build_base_teacher(args, input_shape, _base_sd_from_obj(obj_b), device)
+                del obj_b
+                print(f"[cond] Rebuilt frozen base_teacher from {args.init_ckpt} on resume")
     if not resumed_existing and args.init_ckpt:
         _init_from_base_ckpt()
 
@@ -2891,11 +2967,42 @@ def train(args: ScriptArguments):
         epoch_clock["t"] = time.perf_counter()
         epoch_clock["step"] = global_step
 
-    early_stop_state = {"copy_streak": 0, "stop_reason": None}
+    early_stop_state = {"copy_streak": 0, "stop_reason": None, "u_baseline": None}
+
+    def _bench_enabled() -> bool:
+        return bool(is_cond_ft and args.eval_sources and args.eval_gt64 and args.bench_every > 0)
+
+    def _init_u_baseline():
+        """Step-0 reference for the paired S_V early-stop rule.
+
+        Task U is unconditional, and the conditional model's unconditional path is bit-identical
+        to the base at step 0, so the frozen base teacher gives the step-0 value on the SAME 20
+        fixed noise/c draws used at every later check. Cached in bench_baseline.json so a resumed
+        run compares against the same numbers.
+        """
+        if not _bench_enabled():
+            return
+        bl_path = output_dir / "bench_baseline.json"
+        if bl_path.exists():
+            early_stop_state["u_baseline"] = json.loads(bl_path.read_text(encoding="utf-8"))
+            print(f"[cond] Loaded step-0 U baseline from {bl_path}: S_V={early_stop_state['u_baseline']['U_SV']:.4f}")
+            return
+        if base_teacher is None:
+            print("[cond] WARNING: no base teacher; paired S_V early-stop rule disabled")
+            return
+        from tools.bench_cond import run_uncond_micro
+        u0 = run_uncond_micro(base_teacher, args.eval_gt64, device, use_amp=args.use_amp)
+        bl = {"U_SV": u0["S_V"], "real_SV": u0["real_S_V"], "U_gain": u0["gain"],
+              "init_ckpt": str(args.init_ckpt), "step": int(global_step)}
+        bl_path.write_text(json.dumps(bl, indent=2), encoding="utf-8")
+        early_stop_state["u_baseline"] = bl
+        drift0 = (bl["U_SV"] - bl["real_SV"]) / max(bl["real_SV"], 1e-8)
+        print(f"[cond] Step-0 U baseline: S_V={bl['U_SV']:.4f} (real {bl['real_SV']:.4f}, {drift0:+.1%}), "
+              f"gain={bl['U_gain']:.3f}; stop if S_V moves > {args.cond_stop_sv_points:.0%} of real from here")
     warn_state = {"given_early": [], "given_late": [], "given_warned": False, "d_recent": []}
 
     def _run_micro_bench_and_check_stop(epoch_num: int):
-        if not (is_cond_ft and args.eval_sources and args.eval_gt64):
+        if not _bench_enabled():
             return
         try:
             from tools.bench_cond import run_micro_benchmark
@@ -2929,14 +3036,23 @@ def train(args: ScriptArguments):
                 )
         else:
             early_stop_state["copy_streak"] = 0
-        # Early-stop rule 2: unconditional S_V drift > 10% or gain < 0.70
-        sv_rel = abs(row["U_SV"] - row["real_SV"]) / max(row["real_SV"], 1e-8)
-        if sv_rel > 0.10:
+        # Early-stop rule 2 (paired): unconditional S_V moved more than cond_stop_sv_points
+        # (as a fraction of real S_V) from its step-0 value on the same 20 noise/c draws,
+        # or gain fell below cond_stop_min_gain.
+        bl = early_stop_state["u_baseline"]
+        if bl is not None:
+            sv_move = abs(row["U_SV"] - bl["U_SV"]) / max(bl["real_SV"], 1e-8)
+            print(f"[bench e{epoch_num:02d}] U S_V moved {sv_move:.1%} of real from step 0 "
+                  f"({bl['U_SV']:.4f} -> {row['U_SV']:.4f}; limit {args.cond_stop_sv_points:.0%})")
+            if sv_move > float(args.cond_stop_sv_points):
+                early_stop_state["stop_reason"] = (
+                    f"unconditional S_V moved {sv_move:.1%} of real from its step-0 value "
+                    f"({bl['U_SV']:.4f} -> {row['U_SV']:.4f}, paired draws)"
+                )
+        if early_stop_state["stop_reason"] is None and row["U_gain"] < float(args.cond_stop_min_gain):
             early_stop_state["stop_reason"] = (
-                f"unconditional S_V drifted {sv_rel:.1%} from real ({row['U_SV']:.4f} vs {row['real_SV']:.4f})"
+                f"unconditional gain fell below {args.cond_stop_min_gain:.2f} ({row['U_gain']:.3f})"
             )
-        elif row["U_gain"] < 0.70:
-            early_stop_state["stop_reason"] = f"unconditional gain fell below 0.70 ({row['U_gain']:.3f})"
 
     def do_epoch_end(epoch_num: int, phase: str, is_final: bool = False):
         """Checkpoint + eval/figures at the end of any epoch (either phase)."""
@@ -3038,6 +3154,7 @@ def train(args: ScriptArguments):
                     slices_per_sample=args.adv_slices_per_sample,
                     crossing_frac=0.5,
                     return_join_masks=bool(args.disc_join_channel),
+                    strategy=args.adv_slice_strategy,
                 )
                 fake_inter_slices = fake_inter_t_s = fake_inter_pids = None
             else:
@@ -3390,6 +3507,7 @@ def train(args: ScriptArguments):
               f"local epoch {start_local}")
 
     global_epoch = completed
+    _init_u_baseline()
     _reset_epoch_clock()
     for bi in range(start_block, len(phase_plan)):
         if early_stop_state["stop_reason"] is not None:

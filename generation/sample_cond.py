@@ -4,9 +4,11 @@
 Starting noise matches generate_baseline.py / dflow_inpaint.py:
   - For source index si and seed index s (0..4): seed_id = seed + 200_000 + (si * 5 + s).
   - If --gx-module (e.g. generate_experiments or backbone_study.gx_backbone) is available on
-    PYTHONPATH, uses GX.noise((1, S, S, S), seed_id, device) verbatim so starting noise is
-    identical to bl_inpaint_real_* / D-Flow. Otherwise falls back to a deterministic CPU
-    torch.Generator seeded with seed_id and logs the fallback explicitly.
+    PYTHONPATH, uses GX.noise((1, S, S, S), seed_id, device). Otherwise uses a built-in copy of
+    the same function (torch.Generator on the target device, seeded with seed_id), so starting
+    noise is identical to bl_inpaint_real_* / D-Flow on the same device either way.
+  - Warm index wi = si * 5 + s matches generate_baseline.py's inpaint track (volume i of a warm
+    set = source i // 5, seed base + 200_000) when that set was made with 5 seeds per source.
 
 Binary convention:
   - Generated / model space: pore = (val < 0), solid = (val >= 0).
@@ -112,10 +114,13 @@ def resolve_noise_fn(gx_module: str | None = "generate_experiments"):
             pass
 
     def _fallback_noise(shape, seed_id: int, device: torch.device) -> torch.Tensor:
-        g = torch.Generator(device="cpu").manual_seed(int(seed_id))
-        return torch.randn((1, *shape), generator=g, dtype=torch.float32).to(device)
+        # Verbatim copy of generate_experiments.noise (flow-matching/generation/generate_experiments.py):
+        # a generator ON THE TARGET DEVICE, so the draws are identical to generate_baseline.py /
+        # dflow_inpaint.py on the same device even when that module is not importable.
+        g = torch.Generator(device=device).manual_seed(int(seed_id))
+        return torch.randn((1, *shape), generator=g, device=device)
 
-    return _fallback_noise, "standalone_cpu_generator"
+    return _fallback_noise, "builtin copy of generate_experiments.noise (device generator)"
 
 
 @torch.no_grad()
@@ -202,6 +207,24 @@ def save_baseline_set(
     (meta_dir / "run.json").write_text(json.dumps(run_meta, indent=2), encoding="utf-8")
 
 
+def add_speed_args(p: argparse.ArgumentParser) -> None:
+    """Run-time U-Net speed flags for inference (never read from the checkpoint)."""
+    p.add_argument("--unet-fast", action="store_true",
+                   help="bf16 GroupNorm, SDPA, inplace SiLU, 8^3 windowed attention (see --unet-window-attn)")
+    p.add_argument("--unet-window-attn", type=int, default=-1,
+                   help="-1 default (8 under --unet-fast, else global); 0 = global attention; >0 window size")
+    p.add_argument("--unet-cast-after-out", action="store_true",
+                   help="Inference-only: run the final GroupNorm/SiLU/conv in the autocast dtype (bf16), "
+                        "saving the fp32 copy of the last feature map at 256^3")
+
+
+def apply_speed_args(model: torch.nn.Module, a) -> tuple[torch.nn.Module, dict]:
+    return configure_unet_fast(
+        model, unet_fast=bool(a.unet_fast), window_attn=int(a.unet_window_attn),
+        cast_after_out=bool(a.unet_cast_after_out),
+    )
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Sample one conditional task with midpoint-4.")
     p.add_argument("--ckpt", required=True)
@@ -214,7 +237,7 @@ def parse_args(argv=None):
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--gx-module", default="generate_experiments")
-    p.add_argument("--unet-fast", action="store_true")
+    add_speed_args(p)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-amp", action="store_true")
     p.add_argument("--save-dtype", choices=["float32", "float16"], default="float32")
@@ -226,8 +249,7 @@ def main(argv=None):
     device = torch.device(a.device)
     use_amp = not a.no_amp
     model, info = load_flow_from_checkpoint(a.ckpt, device=device, prefer_ema=True)
-    if a.unet_fast:
-        model, _ = configure_unet_fast(model, unet_fast=True)
+    model, speed_info = apply_speed_args(model, a)
     noise_fn, noise_desc = resolve_noise_fn(a.gx_module)
     sources = load_source_cubes(a.sources, n_max=a.n_src)
     S = int(sources.shape[-1])
@@ -280,6 +302,7 @@ def main(argv=None):
         "model": info,
         "task": a.task,
         "sampler": {"method": "midpoint", "steps": a.steps, "nfe": a.steps * 2},
+        "speed_flags": speed_info,
         "noise_source": noise_desc,
         "cost": cost,
     }

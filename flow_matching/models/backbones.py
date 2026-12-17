@@ -451,16 +451,20 @@ def backbone_config_from_args(args, use_checkpoint: bool | None = None) -> dict[
 
 
 def apply_unet_fast_from_args(model: nn.Module, args, allow_compile: bool = True) -> tuple[nn.Module, dict]:
-    """Apply U-Net fast flags from ScriptArguments or a dict (defaults all off = no-op)."""
+    """Apply U-Net fast flags from the CURRENT run's ScriptArguments or a dict (defaults off = no-op).
+
+    Never call this with a checkpoint's saved args: speed flags are chosen at run time.
+    ``unet_cast_after_out`` is inference-only and is not read here (see configure_unet_fast).
+    """
+    w = _get(args, "unet_window_attn", -1)
     return configure_unet_fast(
         model,
         unet_fast=bool(_get(args, "unet_fast", False)),
         gn_bf16=bool(_get(args, "unet_gn_bf16", False)),
         sdpa=bool(_get(args, "unet_sdpa", False)),
-        cast_after_out=bool(_get(args, "unet_cast_after_out", False)),
         inplace_silu=bool(_get(args, "unet_inplace_silu", False)),
         nonreentrant_ckpt=bool(_get(args, "unet_nonreentrant_ckpt", False)),
-        window_attn=int(_get(args, "unet_window_attn", 0) or 0),
+        window_attn=-1 if w is None else int(w),
         compile_model=bool(allow_compile and _get(args, "unet_compile", False)),
     )
 
@@ -468,9 +472,10 @@ def apply_unet_fast_from_args(model: nn.Module, args, allow_compile: bool = True
 def build_flow_from_args(args, input_shape, use_checkpoint: bool | None = None) -> nn.Module:
     cfg = backbone_config_from_args(args, use_checkpoint=use_checkpoint)
     name = cfg.pop("backbone")
-    model = build_flow(input_shape, name, **cfg)
-    model, _ = apply_unet_fast_from_args(model, args, allow_compile=False)
-    return model
+    # Speed flags (--unet-fast etc.) are deliberately NOT applied here: this is also the
+    # checkpoint loader's path, and a checkpoint's saved training flags must never change
+    # how it runs later. Callers apply flags for the current run via apply_unet_fast_from_args.
+    return build_flow(input_shape, name, **cfg)
 
 
 def write_backbone_json(path: Path, args, input_shape) -> None:
