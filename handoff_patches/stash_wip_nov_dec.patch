@@ -1,0 +1,448 @@
+diff --git a/backbone_study/gx_load_model.py b/backbone_study/gx_load_model.py
+index be07940..2a3ece4 100644
+--- a/backbone_study/gx_load_model.py
++++ b/backbone_study/gx_load_model.py
+@@ -14,14 +14,25 @@ adds the backbone and its settings, so every set's meta/run.json records them.
+ """
+ from __future__ import annotations
+ 
++import os
+ import sys
+ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ 
+-from flow_matching.models.backbones import load_flow_from_checkpoint  # noqa: E402
++from flow_matching.models.backbones import (  # noqa: E402
++    load_flow_from_checkpoint, set_channel_norm_impl, set_sdpa_attention,
++)
+ 
+ 
+ def load_model(T, ckpt, device):
+     flow, info = load_flow_from_checkpoint(ckpt, device=device)
++    if os.environ.get("CSF_USE_SDPA", "0") in ("1", "true", "True"):
++        n = set_sdpa_attention(flow, True)
++        info["sdpa_layers"] = n
++    cn_impl = os.environ.get("CSF_CHANNEL_NORM_IMPL", "").strip()
++    if cn_impl:
++        n = set_channel_norm_impl(flow, cn_impl)
++        info["channel_norm_impl"] = cn_impl
++        info["channel_norm_layers"] = n
+     return flow, tuple(info["input_shape"]), info
+diff --git a/flow_matching/models/backbones.py b/flow_matching/models/backbones.py
+index ce54747..7e6c9f8 100644
+--- a/flow_matching/models/backbones.py
++++ b/flow_matching/models/backbones.py
+@@ -41,10 +41,11 @@ import torch.nn.functional as F
+ from torch.utils.checkpoint import checkpoint as _torch_checkpoint
+ 
+ from .nn import timestep_embedding
+-from .unet import AttentionBlock, UNetModelWrapper
++from .unet import AttentionBlock, UNetModelWrapper, set_sdpa_attention
+ 
+ BACKBONES = ("unet_base", "unet_local", "convnext_v2")
+ PADDING_MODES = ("zeros", "replicate", "reflect", "circular")
++CHANNEL_NORM_IMPLS = ("legacy", "chunked")
+ 
+ 
+ # =====================================================================
+@@ -58,27 +59,88 @@ class ChannelNorm(nn.Module):
+     channels); ``kind="rms"`` only divides by the channel RMS (EDM2-style pixel
+     norm). Learnable per-channel scale and shift, the same parameter count as
+     the GroupNorm it replaces.
++
++    ``impl="legacy"`` (default): exact original fp32 full-tensor implementation.
++    ``impl="chunked"``: uses fused ``F.layer_norm`` in channels-last (for
++    ``kind="layer"``) and chunks along depth when tensor size exceeds
++    ``chunk_elems`` so peak VRAM stays in the input dtype (bf16) without
++    materialising full-volume fp32 copies (eliminates the 9.00 GiB 256^3 OOM).
+     """
+ 
+-    def __init__(self, channels: int, kind: str = "layer", eps: float = 1e-6):
++    def __init__(self, channels: int, kind: str = "layer", eps: float = 1e-6,
++                 impl: str = "legacy", chunk_elems: int = 16 * 1024 * 1024):
+         super().__init__()
+         if kind not in ("layer", "rms"):
+             raise ValueError(f"ChannelNorm kind must be 'layer' or 'rms', got {kind!r}")
++        if impl not in CHANNEL_NORM_IMPLS:
++            raise ValueError(f"ChannelNorm impl must be one of {CHANNEL_NORM_IMPLS}, got {impl!r}")
+         self.kind = kind
+         self.eps = eps
++        self.impl = impl
++        self.chunk_elems = int(chunk_elems)
+         self.weight = nn.Parameter(torch.ones(channels))
+         self.bias = nn.Parameter(torch.zeros(channels))
+ 
+-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        xf = x.float()
++    def _norm_slab(self, slab: torch.Tensor) -> torch.Tensor:
+         if self.kind == "layer":
+-            xf = xf - xf.mean(dim=1, keepdim=True)
++            # Permute channel dim last -> single fused LayerNorm kernel (bf16 IO, fp32 stats).
++            perm_to = (0,) + tuple(range(2, slab.dim())) + (1,)
++            perm_back = (0, slab.dim() - 1) + tuple(range(1, slab.dim() - 1))
++            y = F.layer_norm(
++                slab.permute(perm_to).contiguous(),
++                (self.weight.numel(),),
++                self.weight.to(slab.dtype),
++                self.bias.to(slab.dtype),
++                self.eps,
++            )
++            return y.permute(perm_back)
++        # kind == "rms": fp32 only on this slab, cast back to input dtype immediately
++        xf = slab.float()
+         xf = xf * torch.rsqrt(xf.pow(2).mean(dim=1, keepdim=True) + self.eps)
+-        shape = (1, -1) + (1,) * (x.dim() - 2)
+-        return (xf * self.weight.view(shape) + self.bias.view(shape)).type(x.dtype)
++        shape = (1, -1) + (1,) * (slab.dim() - 2)
++        return (xf * self.weight.float().view(shape) + self.bias.float().view(shape)).to(slab.dtype)
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        if self.impl == "legacy":
++            xf = x.float()
++            if self.kind == "layer":
++                xf = xf - xf.mean(dim=1, keepdim=True)
++            xf = xf * torch.rsqrt(xf.pow(2).mean(dim=1, keepdim=True) + self.eps)
++            shape = (1, -1) + (1,) * (x.dim() - 2)
++            return (xf * self.weight.view(shape) + self.bias.view(shape)).type(x.dtype)
++
++        # chunked / fused path: for small tensors (e.g. 64^3), run in one fused call;
++        # for large volumes (128^3 / 256^3), chunk along depth D to bound peak scratch.
++        if x.dim() >= 3 and x.numel() > self.chunk_elems and x.shape[2] > 1:
++            D = x.shape[2]
++            per_slice = max(1, x.numel() // D)
++            step = max(1, self.chunk_elems // per_slice)
++            if not torch.is_grad_enabled():
++                out = torch.empty_like(x)
++                for z0 in range(0, D, step):
++                    z1 = min(D, z0 + step)
++                    out[:, :, z0:z1] = self._norm_slab(x[:, :, z0:z1])
++                return out
++            chunks = [self._norm_slab(x[:, :, z0:min(D, z0 + step)]) for z0 in range(0, D, step)]
++            return torch.cat(chunks, dim=2)
++        return self._norm_slab(x).contiguous()
+ 
+     def extra_repr(self) -> str:
+-        return f"{self.weight.numel()}, kind={self.kind}"
++        return f"{self.weight.numel()}, kind={self.kind}, impl={self.impl}"
++
++
++def set_channel_norm_impl(model: nn.Module, impl: str = "chunked",
++                          chunk_elems: int = 16 * 1024 * 1024) -> int:
++    """Switch every ChannelNorm in ``model`` between 'legacy' and 'chunked'."""
++    if impl not in CHANNEL_NORM_IMPLS:
++        raise ValueError(f"ChannelNorm impl must be one of {CHANNEL_NORM_IMPLS}, got {impl!r}")
++    n = 0
++    for m in model.modules():
++        if isinstance(m, ChannelNorm):
++            m.impl = impl
++            m.chunk_elems = int(chunk_elems)
++            n += 1
++    return n
+ 
+ 
+ def _timesteps(t: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+@@ -123,6 +185,7 @@ def build_unet_base(input_shape, num_channels: int = 48, num_res_blocks: int = 2
+ # =====================================================================
+ def build_unet_local(input_shape, num_channels: int = 48, num_res_blocks: int = 2,
+                      use_checkpoint: bool = False, norm: str = "layer",
++                     norm_impl: str = "legacy",
+                      bottleneck_attn: bool = False, padding_mode: str = "zeros",
+                      **_unused) -> nn.Module:
+     """A with GroupNorm replaced, the middle-block attention removed and the padding mode set.
+@@ -135,7 +198,7 @@ def build_unet_local(input_shape, num_channels: int = 48, num_res_blocks: int =
+         # (GroupNorm(48) needs every width divisible by 48). Same parameter names.
+         from . import unet as _unet
+         original = _unet.normalization
+-        _unet.normalization = lambda ch: ChannelNorm(ch, kind=norm, eps=1e-6)
++        _unet.normalization = lambda ch: ChannelNorm(ch, kind=norm, eps=1e-6, impl=norm_impl)
+         try:
+             model = build_unet_base(input_shape, num_channels, num_res_blocks, use_checkpoint)
+         finally:
+@@ -148,7 +211,7 @@ def build_unet_local(input_shape, num_channels: int = 48, num_res_blocks: int =
+         for parent in model.modules():
+             for name, child in list(parent.named_children()):
+                 if isinstance(child, nn.GroupNorm):
+-                    setattr(parent, name, ChannelNorm(child.num_channels, kind=norm, eps=1e-6))
++                    setattr(parent, name, ChannelNorm(child.num_channels, kind=norm, eps=1e-6, impl=norm_impl))
+                     replaced += 1
+         if replaced == 0 and not any(isinstance(m, ChannelNorm) for m in model.modules()):
+             raise RuntimeError("unet_local: no normalisation layer found")
+@@ -413,6 +476,9 @@ def backbone_config_from_args(args, use_checkpoint: bool | None = None) -> dict[
+         cfg["num_res_blocks"] = int(_get(args, "unet_num_res_blocks", 2))
+     if name == "unet_local":
+         cfg["norm"] = str(_get(args, "bb_norm", "layer"))
++        norm_impl = str(_get(args, "bb_norm_impl", "legacy"))
++        if norm_impl != "legacy":
++            cfg["norm_impl"] = norm_impl
+         cfg["bottleneck_attn"] = bool(_get(args, "bb_bottleneck_attn", False))
+         cfg["padding_mode"] = str(_get(args, "bb_padding_mode", "zeros"))
+     if name == "convnext_v2":
+@@ -479,13 +545,24 @@ def load_flow_from_checkpoint(path, device="cpu", input_shape=None, prefer_ema:
+     args.update(args_override or {})
+     shape = tuple(int(v) for v in (input_shape or saved_shape or (1, 64, 64, 64)))
+     model = build_flow_from_args(args, shape, use_checkpoint=False)
+-    model.load_state_dict(sd, strict=True)
++    if bool(args.get("inpaint_cond", False)):
++        from .inpaint_cond import ConditionalInpaintFlow
++        extra = int(args.get("inpaint_extra_channels", 2))
++        model = ConditionalInpaintFlow(model, extra_channels=extra)
++        # Allow loading state dicts saved from either the wrapper ("base.*") or the raw extended stem
++        if any(k.startswith("base.") for k in sd):
++            model.load_state_dict(sd, strict=True)
++        else:
++            model.base.load_state_dict(sd, strict=True)
++    else:
++        model.load_state_dict(sd, strict=True)
+     model.to(device).eval()
+     cfg = backbone_config_from_args(args, use_checkpoint=False)
+     info = {"weights": tag, "input_shape": list(shape), "path": str(path), **cfg,
+             "unet_num_channels": int(args.get("unet_num_channels", 48)),
+             "unet_num_res_blocks": int(args.get("unet_num_res_blocks", 2)),
+             "ckpt_sigma_dc": args.get("sigma_dc"),
++            "inpaint_cond": bool(args.get("inpaint_cond", False)),
+             "parameters": int(sum(p.numel() for p in model.parameters()))}
+     info.pop("use_checkpoint", None)
+     return model, info
+@@ -496,10 +573,13 @@ def _sidecar_to_args(cfg: dict) -> dict:
+     name = cfg.get("backbone", "unet_base")
+     a = {"backbone": name}
+     m = {"num_channels": "unet_num_channels", "num_res_blocks": "unet_num_res_blocks",
+-         "norm": "bb_norm", "bottleneck_attn": "bb_bottleneck_attn", "padding_mode": "bb_padding_mode",
++         "norm": "bb_norm", "norm_impl": "bb_norm_impl", "bottleneck_attn": "bb_bottleneck_attn",
++         "padding_mode": "bb_padding_mode",
+          "width": "cnx_width", "channel_mult": "cnx_channel_mult", "depths": "cnx_depths",
+          "dec_depths": "cnx_dec_depths", "mid_depth": "cnx_mid_depth", "kernel_size": "cnx_kernel_size",
+-         "mlp_ratio": "cnx_mlp_ratio", "grn": "cnx_grn", "channels_last": "cnx_channels_last", "dw_impl": "cnx_dw_impl", "sigma_dc": "sigma_dc"}
++         "mlp_ratio": "cnx_mlp_ratio", "grn": "cnx_grn", "channels_last": "cnx_channels_last",
++         "dw_impl": "cnx_dw_impl", "sigma_dc": "sigma_dc",
++         "inpaint_cond": "inpaint_cond", "inpaint_extra_channels": "inpaint_extra_channels"}
+     for k, v in cfg.items():
+         if k in m:
+             a[m[k]] = v
+diff --git a/flow_matching/models/unet.py b/flow_matching/models/unet.py
+index 0cc62c9..7948141 100644
+--- a/flow_matching/models/unet.py
++++ b/flow_matching/models/unet.py
+@@ -299,12 +299,15 @@ def count_flops_attn(model, _x, y):
+ class QKVAttentionLegacy(nn.Module):
+     """A module which performs QKV attention.
+ 
+-    Matches legacy QKVAttention + input/output heads shaping
++    Matches legacy QKVAttention + input/output heads shaping.
++    Set ``use_sdpa=True`` (via ``set_sdpa_attention``) for O(N) memory inference
++    at large spatial resolutions (e.g. 256^3). Default is False (unchanged training).
+     """
+ 
+-    def __init__(self, n_heads):
++    def __init__(self, n_heads, use_sdpa: bool = False):
+         super().__init__()
+         self.n_heads = n_heads
++        self.use_sdpa = bool(use_sdpa)
+ 
+     def forward(self, qkv):
+         """Apply QKV attention.
+@@ -315,6 +318,15 @@ class QKVAttentionLegacy(nn.Module):
+         bs, width, length = qkv.shape
+         assert width % (3 * self.n_heads) == 0
+         ch = width // (3 * self.n_heads)
++        if self.use_sdpa:
++            q, k, v = qkv.reshape(bs, self.n_heads, ch * 3, length).split(ch, dim=2)
++            # F.scaled_dot_product_attention expects [B, H, T, C] and scales by 1/sqrt(ch),
++            # identical to (1/sqrt(sqrt(ch)))^2 in the legacy path.
++            q = q.transpose(-1, -2).contiguous()
++            k = k.transpose(-1, -2).contiguous()
++            v = v.transpose(-1, -2).contiguous()
++            a = F.scaled_dot_product_attention(q, k, v)
++            return a.transpose(-1, -2).reshape(bs, -1, length)
+         q, k, v = qkv.reshape(bs * self.n_heads, ch * 3, length).split(ch, dim=1)
+         scale = 1 / math.sqrt(math.sqrt(ch))
+         weight = th.einsum("bct,bcs->bts", q * scale, k * scale)  # More stable with f16 than dividing afterwards
+@@ -330,9 +342,10 @@ class QKVAttentionLegacy(nn.Module):
+ class QKVAttention(nn.Module):
+     """A module which performs QKV attention and splits in a different order."""
+ 
+-    def __init__(self, n_heads):
++    def __init__(self, n_heads, use_sdpa: bool = False):
+         super().__init__()
+         self.n_heads = n_heads
++        self.use_sdpa = bool(use_sdpa)
+ 
+     def forward(self, qkv):
+         """Apply QKV attention.
+@@ -343,6 +356,13 @@ class QKVAttention(nn.Module):
+         bs, width, length = qkv.shape
+         assert width % (3 * self.n_heads) == 0
+         ch = width // (3 * self.n_heads)
++        if self.use_sdpa:
++            q, k, v = qkv.chunk(3, dim=1)
++            q = q.reshape(bs, self.n_heads, ch, length).transpose(-1, -2).contiguous()
++            k = k.reshape(bs, self.n_heads, ch, length).transpose(-1, -2).contiguous()
++            v = v.reshape(bs, self.n_heads, ch, length).transpose(-1, -2).contiguous()
++            a = F.scaled_dot_product_attention(q, k, v)
++            return a.transpose(-1, -2).reshape(bs, -1, length)
+         q, k, v = qkv.chunk(3, dim=1)
+         scale = 1 / math.sqrt(math.sqrt(ch))
+         weight = th.einsum(
+@@ -359,6 +379,16 @@ class QKVAttention(nn.Module):
+         return count_flops_attn(model, _x, y)
+ 
+ 
++def set_sdpa_attention(model: nn.Module, enabled: bool = True) -> int:
++    """Toggle SDPA on every QKVAttention / QKVAttentionLegacy in ``model``."""
++    n = 0
++    for m in model.modules():
++        if isinstance(m, (QKVAttentionLegacy, QKVAttention)):
++            m.use_sdpa = bool(enabled)
++            n += 1
++    return n
++
++
+ class UNetModel(nn.Module):
+     """The full UNet model with attention and timestep embedding.
+ 
+diff --git a/train.py b/train.py
+index 32f6502..2cb634e 100644
+--- a/train.py
++++ b/train.py
+@@ -224,6 +224,7 @@ class ScriptArguments:
+     # reflow and sampler are identical for every backbone.
+     backbone: str = "unet_base"
+     bb_norm: str = "layer"             # unet_local: layer | rms | group
++    bb_norm_impl: str = "legacy"       # ChannelNorm impl: legacy (exact fp32) | chunked (bf16 fused/chunked)
+     bb_bottleneck_attn: bool = False   # unet_local: keep the global middle-block attention
+     bb_padding_mode: str = "zeros"     # unet_local, convnext_v2: zeros | replicate | reflect | circular
+     cnx_width: int = 48
+@@ -262,6 +263,9 @@ class ScriptArguments:
+     resume: bool = True
+     eval_every: int = 5               # figures + descriptors (midpoint sampling, PoreSpy); no effect on training
+     save_every: int = 5
++    export_every: int = 0             # if >0, write lightweight weights-only export_e{epoch}/ every N epochs
++    keep_only_latest_ckpt: bool = False  # if True, remove older full ckpt_epoch_*.pth (keeping newest + resume ckpt)
++    stop_after_epoch: int = 0         # if >0, stop cleanly after this global epoch without altering LR schedule
+     grad_log_every: int = 0
+ 
+     # Flow trajectory diagnostics (laminar vs turbulent)
+@@ -2497,11 +2501,13 @@ def train(args: ScriptArguments):
+ 
+     # ---- Resume ----
+     start_epoch, global_step = 0, 0
++    initial_resume_path: Path | None = None
+     if args.resume:
+         resume_path = _find_resume_checkpoint(output_dir)
+         if resume_path is None:
+             print("Resume requested but no checkpoint found. Starting from scratch.")
+         else:
++            initial_resume_path = resume_path.resolve()
+             start_epoch, global_step = _load_checkpoint_maybe(
+                 resume_path, flow, device, optimizer_G, disc, optimizer_D, flow_ema,
+             )
+@@ -2563,9 +2569,30 @@ def train(args: ScriptArguments):
+         epoch_clock["t"] = time.perf_counter()
+         epoch_clock["step"] = global_step
+ 
++    def _export_weights_snapshot(epoch_num: int, phase: str, source_ckpt: Path | None = None):
++        """Write lightweight weights-only export_e{epoch_num}/ matching export_weights.py."""
++        dest = output_dir / f"export_e{epoch_num}"
++        dest.mkdir(parents=True, exist_ok=True)
++        torch.save(flow.state_dict(), dest / "ckpt.pth")
++        torch.save(flow_ema.state_dict(), dest / "ckpt_ema.pth")
++        write_backbone_json(dest / "backbone.json", args, input_shape)
++        meta = {
++            "source": str(source_ckpt.resolve()) if source_ckpt is not None else "in_training",
++            "epoch": int(epoch_num),
++            "phase": phase,
++            "global_step": int(global_step),
++            "backbone": getattr(args, "backbone", "unet_base"),
++            "sigma_dc": getattr(args, "sigma_dc", None),
++            "ckpt.pth": "model_state_dict (trained)",
++            "ckpt_ema.pth": "ema_state_dict",
++        }
++        (dest / "export.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
++        print(f"Weights exported: {dest}  (epoch={epoch_num}, phase={phase})")
++
+     def do_epoch_end(epoch_num: int, phase: str):
+         """Checkpoint + eval/figures at the end of any epoch (either phase)."""
+         _log_epoch_cost(epoch_num, phase)
++        saved_ckpt: Path | None = None
+         if args.save_every > 0 and (epoch_num % args.save_every == 0):
+             ckpt_path = output_dir / f"ckpt_epoch_{epoch_num:04d}.pth"
+             torch.save({
+@@ -2580,8 +2607,23 @@ def train(args: ScriptArguments):
+             }, ckpt_path)
+             torch.save(flow.state_dict(), output_dir / "ckpt.pth")
+             torch.save(flow_ema.state_dict(), output_dir / "ckpt_ema.pth")
++            saved_ckpt = ckpt_path
+             print(f"Checkpoint saved: {ckpt_path}  (phase={phase})")
+ 
++        if args.export_every > 0 and (epoch_num % args.export_every == 0):
++            _export_weights_snapshot(epoch_num, phase, source_ckpt=saved_ckpt)
++
++        if saved_ckpt is not None and getattr(args, "keep_only_latest_ckpt", False):
++            keep = {saved_ckpt.resolve()}
++            if initial_resume_path is not None:
++                keep.add(initial_resume_path)
++            for old in sorted(output_dir.glob("ckpt_epoch_*.pth")):
++                if old.resolve() not in keep:
++                    try:
++                        old.unlink()
++                    except OSError as e:
++                        print(f"cleanup skipped for {old}: {e}")
++
+         if args.eval_every > 0 and (epoch_num % args.eval_every == 0):
+             _save_epoch_figures(epoch_num)
+             try:
+@@ -2706,6 +2748,10 @@ def train(args: ScriptArguments):
+                 "train/loss_fm": g_metrics["loss_fm"],
+                 "train/loss_bin": g_metrics["loss_bin"],
+                 "train/loss_por": g_metrics["loss_por"],
++                "train/loss_div": g_metrics["loss_div"],
++                "train/loss_dc_anchor": g_metrics["loss_dc_anchor"],
++                "train/c_field_std": g_metrics["c_field_std"],
++                "train/div_batch_spread": g_metrics["div_batch_spread"],
+                 "train/loss_smooth": g_metrics["loss_smooth"],
+                 "train/loss_straight": g_metrics["loss_straight"],
+                 "train/real_score_term": d_metrics["real_score_term"],
+@@ -2731,6 +2777,8 @@ def train(args: ScriptArguments):
+                         grad_metrics["grad/ratio_fm_over_adv"]  = g_metrics["grad_fm"] / denom
+                     if "grad_por" in g_metrics:
+                         grad_metrics["grad/ratio_por_over_adv"] = g_metrics["grad_por"] / denom
++                    if "grad_dc_anchor" in g_metrics:
++                        grad_metrics["grad/ratio_dc_anchor_over_adv"] = g_metrics["grad_dc_anchor"] / denom
+                 experiment.log_metrics(grad_metrics, step=global_step)
+ 
+             if args.grad_log_every and (global_step % args.grad_log_every == 0):
+@@ -2888,21 +2936,29 @@ def train(args: ScriptArguments):
+               f"({phase_plan[start_block][0] if start_block < len(phase_plan) else 'done'}), "
+               f"local epoch {start_local}")
+ 
++    stop_at = int(getattr(args, "stop_after_epoch", 0) or 0)
+     global_epoch = completed
+     _reset_epoch_clock()
+     for bi in range(start_block, len(phase_plan)):
++        if stop_at > 0 and global_epoch >= stop_at:
++            print(f"Reached stop_after_epoch={stop_at}; stopping cleanly.")
++            break
+         phase, count = phase_plan[bi]
+         local0 = start_local if bi == start_block else 0
+         if phase == "adv":
+             for le in range(local0, count):
++                if stop_at > 0 and global_epoch >= stop_at:
++                    break
+                 run_adversarial_epoch(global_epoch, total_epochs)
+                 global_epoch += 1
+                 do_epoch_end(global_epoch, phase="adv")
+         else:  # reflow
+-            global_epoch = run_reflow_block(
+-                n_epochs=count, start_local_epoch=local0,
+-                total_label=total_epochs, global_epoch_at_start=global_epoch,
+-            )
++            rem = min(count, local0 + max(0, stop_at - global_epoch)) if stop_at > 0 else count
++            if rem > local0:
++                global_epoch = run_reflow_block(
++                    n_epochs=rem, start_local_epoch=local0,
++                    total_label=total_epochs, global_epoch_at_start=global_epoch,
++                )
+ 
+     torch.save(flow.state_dict(), output_dir / "ckpt.pth")
+     torch.save(flow_ema.state_dict(), output_dir / "ckpt_ema.pth")

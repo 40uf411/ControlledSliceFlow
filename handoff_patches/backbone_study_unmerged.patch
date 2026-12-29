@@ -1,0 +1,176 @@
+diff --git a/backbone_study/README.md b/backbone_study/README.md
+index c8156e5..e3e72c2 100644
+--- a/backbone_study/README.md
++++ b/backbone_study/README.md
+@@ -68,6 +68,7 @@ direct depthwise kernel, 118 s through cuDNN (channels-last) and 17.0 s by FFT,
+ | `backbone_study/gx_backbone.py` | `--gx-module` for `generate_baseline.py`: `generate_experiments.py` with that `load_model`, no edit needed. |
+ | `backbone_study/export_weights.py` | One epoch's trained and EMA weights + `backbone.json`, from `ckpt_epoch_XXXX.pth`. |
+ | `backbone_study/sample_epoch.sh` | Model-card sets for every arm at one epoch, fast and quality sampler. |
++| `backbone_study/analyze_epoch.sh` | BLM + BLF + BLC on those sets (no permeability) and a side-by-side card. |
+ | `backbone_study/forward.py` | `--forward` adapter and factories for the toolkit's `cost_benchmark.py`. |
+ | `backbone_study/erf.py` | Effective receptive field per network call, plus the noise-swap reach of the full sampler. |
+ | `backbone_study/bench_speed.py` | GPU speed check: which kernel the depthwise 3D convolution gets and its time (kernel 7/5/3, contiguous vs channels-last), and one training-like generator step per arm. Run it before a long training run. |
+@@ -177,6 +178,14 @@ EPOCH=100 WEIGHTS=ckpt_ema.pth bash backbone_study/sample_epoch.sh
+ Sets land in `$CSF_OUT/<material>/<arm>_e60_<mid4|mid64>/baseline/bl_uncond64/`, which is
+ where the BL stage of `run_pipelines.ps1 -Model <tag>` reads them.
+ 
++Analysis of those sets without permeability (stages BLM, BLF, BLC, then one card with every
++tag side by side), from the analysis_toolkit folder:
++
++```bash
++export CSF_OUT=... CSF_GT64=... CSF_PAPER=...     # CSF_PAPER optional
++bash <repo>/backbone_study/analyze_epoch.sh
++```
++
+ ## 3. Cost (no training needed)
+ 
+ Run from the repo root (`$TOOLKIT` = the analysis_toolkit folder):
+diff --git a/backbone_study/analyze_epoch.sh b/backbone_study/analyze_epoch.sh
+new file mode 100755
+index 0000000..30d77bd
+--- /dev/null
++++ b/backbone_study/analyze_epoch.sh
+@@ -0,0 +1,80 @@
++#!/usr/bin/env bash
++# Model-card analysis of the sets written by sample_epoch.sh, without permeability:
++# for every <arm>_e<EPOCH>_<sampler> tag, the BLM, BLF and BLC stages of run_pipelines.ps1,
++# then one card with all tags side by side.
++#
++#   cd <analysis_toolkit>                  # configs/framework/BL_model.yaml, scripts/baseline_card.py
++#   export CSF_OUT=/path/to/csf_out CSF_GT64=/path/to/gt/carbonate_64
++#   export CSF_PAPER=/path/to/generated_volumes.npy        # optional: published volumes
++#   bash /path/to/ControlledSliceFlow/backbone_study/analyze_epoch.sh
++#
++# Same overrides as sample_epoch.sh (EPOCH, ARMS, SAMPLERS names, WEIGHTS), plus
++#   FACES=/path/to/analyze_faces.py      (default: repo root, then generation/)
++#   COMPARE="unet_base_e100"             extra existing cards to add to the side-by-side card
++# Per tag, reports go to $CSF_OUT/reports/<tag>/baseline/{model,faces,card}; the
++# side-by-side card to $CSF_OUT/reports/backbones_e<EPOCH>/card/card.md.
++set -euo pipefail
++
++: "${CSF_OUT:?export CSF_OUT}"
++: "${CSF_GT64:?export CSF_GT64 (the real 0/1 64^3 crops)}"
++MATERIAL=${MATERIAL:-carbonate}
++EPOCH=${EPOCH:-60}
++WEIGHTS=${WEIGHTS:-ckpt.pth}
++ARMS=${ARMS:-"unet_base unet_local convnext_v2"}
++SAMPLERS=${SAMPLERS:-"mid4:midpoint:4 mid64:midpoint:64"}
++COMPARE=${COMPARE:-}
++CFG=configs/framework
++REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++FACES=${FACES:-}
++for f in "$REPO/analyze_faces.py" "$REPO/generation/analyze_faces.py"; do
++  [[ -z $FACES && -f $f ]] && FACES=$f
++done
++[[ -f $CFG/BL_model.yaml && -f scripts/baseline_card.py ]] || { echo "run from the analysis_toolkit folder"; exit 1; }
++[[ -n $FACES && -f $FACES ]] || { echo "analyze_faces.py not found: set FACES=/path/to/analyze_faces.py"; exit 1; }
++command -v microstructure-toolkit >/dev/null || { echo "microstructure-toolkit not on PATH (activate the toolkit env)"; exit 1; }
++SFX=""; [[ $WEIGHTS == ckpt_ema.pth ]] && SFX="_ema"
++
++# BL_model.yaml without the Paper dataset when the published volumes are not there
++MODEL_CFG=$CFG/BL_model.yaml
++if [[ -z ${CSF_PAPER:-} || ! -e ${CSF_PAPER:-/nonexistent} ]]; then
++  echo "published volumes not found (CSF_PAPER): model card without them"
++  export CSF_PAPER=none
++  MODEL_CFG=$CSF_OUT/reports/BL_model_nopaper.yaml
++  mkdir -p "$(dirname "$MODEL_CFG")"
++  sed '/^  - name: Paper$/,+1d' "$CFG/BL_model.yaml" > "$MODEL_CFG"
++fi
++
++TAGS=()
++for spec in $SAMPLERS; do
++  sname=${spec%%:*}
++  for arm in $ARMS; do TAGS+=("${arm}_e${EPOCH}${SFX}_${sname}"); done
++done
++
++for tag in "${TAGS[@]}"; do
++  bl=$CSF_OUT/$MATERIAL/$tag/baseline
++  rep=$CSF_OUT/reports/$tag/baseline
++  if [[ ! -f $bl/bl_uncond64/volumes.npy ]]; then echo "missing, skipped: $bl/bl_uncond64"; continue; fi
++  echo "===== $tag"
++  t0=$SECONDS
++  if [[ -f $rep/model/tables/phase_fractions_per_sample.csv ]]; then
++    echo "  BLM done before, kept (delete $rep/model to redo)"
++  else
++    CSF_MODEL=$tag microstructure-toolkit "$MODEL_CFG"                      # BLM
++  fi
++  faces=(GT64="$CSF_GT64" Gen64="$bl/bl_uncond64")
++  [[ $CSF_PAPER != none ]] && faces+=(Paper="$CSF_PAPER")
++  python "$FACES" "${faces[@]}" --binary GT64 --depths 1 3 6 --out "$rep/faces"   # BLF
++  python scripts/baseline_card.py --reports "$rep" --sets "$bl" --label "$tag" --out "$rep/card"   # BLC
++  echo "  $tag done in $(( (SECONDS - t0) / 60 )) min"
++done
++
++# all tags (and COMPARE cards) side by side
++cards=()
++for tag in "${TAGS[@]:1}" $COMPARE; do
++  c=$CSF_OUT/reports/$tag/baseline/card/card.json
++  [[ -f $c ]] && cards+=("$c") || echo "no card for $tag"
++done
++first=${TAGS[0]}
++python scripts/baseline_card.py --reports "$CSF_OUT/reports/$first/baseline" \
++  --sets "$CSF_OUT/$MATERIAL/$first/baseline" --label "$first" \
++  --out "$CSF_OUT/reports/backbones_e${EPOCH}${SFX}/card" --compare "${cards[@]}"
+diff --git a/backbone_study/gx_backbone.py b/backbone_study/gx_backbone.py
+index 149e829..120ac3d 100644
+--- a/backbone_study/gx_backbone.py
++++ b/backbone_study/gx_backbone.py
+@@ -4,8 +4,10 @@
+ 
+ Every helper (noise, scalar_c, rollout, save_set, ...) is generate_experiments.py's own;
+ only ``load_model`` is replaced by backbone_study.gx_load_model.load_model, which builds
+-the network from the checkpoint's backbone. Set GX_BASE_MODULE to use another helper
+-module (e.g. generate_experiments_base).
++the network from the checkpoint's backbone.
++
++The helper module is looked up as GX_BASE_MODULE if set, else generate_experiments, else
++generate_experiments_base; in the current directory, the repo root, and generation/.
+ """
+ from __future__ import annotations
+ 
+@@ -14,8 +16,25 @@ import os
+ import sys
+ from pathlib import Path
+ 
+-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-_gx = importlib.import_module(os.environ.get("GX_BASE_MODULE", "generate_experiments"))
++_ROOT = Path(__file__).resolve().parents[1]
++for _p in (Path.cwd(), _ROOT, _ROOT / "generation", Path.cwd() / "generation"):
++    if str(_p) not in sys.path:
++        sys.path.append(str(_p))
++
++_names = [os.environ["GX_BASE_MODULE"]] if os.environ.get("GX_BASE_MODULE") else \
++    ["generate_experiments", "generate_experiments_base"]
++_gx = None
++for _n in _names:
++    try:
++        _gx = importlib.import_module(_n)
++        break
++    except ModuleNotFoundError as e:
++        if e.name != _n:          # the module exists but one of its imports is missing
++            raise
++if _gx is None:
++    raise ModuleNotFoundError(
++        f"none of {_names} found in {Path.cwd()}, {_ROOT} or generation/: copy generate_experiments.py "
++        f"(from the project's generation/ folder) next to generate_baseline.py, or set GX_BASE_MODULE")
+ 
+ from backbone_study.gx_load_model import load_model  # noqa: E402,F401
+ 
+diff --git a/backbone_study/sample_epoch.sh b/backbone_study/sample_epoch.sh
+index 5b0c762..010f8c9 100755
+--- a/backbone_study/sample_epoch.sh
++++ b/backbone_study/sample_epoch.sh
+@@ -31,9 +31,11 @@ RUN_unet_base=${RUN_A:-outputs_bb/unet_base/cfm/p3D}           # folders holding
+ RUN_unet_local=${RUN_B:-outputs_bb/unet_local/cfm/p3D}
+ RUN_convnext_v2=${RUN_C:-outputs_bb/convnext_v2/cfm/p3D}
+ 
+-for f in train.py generate_baseline.py generate_experiments.py; do
+-  [[ -f $f ]] || { echo "missing ./$f: run from the repo root, with the generation/ scripts copied next to train.py"; exit 1; }
++for f in train.py generate_baseline.py; do
++  [[ -f $f ]] || { echo "missing ./$f: run from the repo root, with generate_baseline.py next to train.py"; exit 1; }
+ done
++ls generate_experiments.py generate_experiments_base.py generation/generate_experiments.py >/dev/null 2>&1 || \
++  [[ -n ${GX_BASE_MODULE:-} ]] || { echo "missing generate_experiments.py: copy it next to generate_baseline.py"; exit 1; }
+ E4=$(printf "%04d" "$EPOCH")
+ SFX=""; [[ $WEIGHTS == ckpt_ema.pth ]] && SFX="_ema"
+ 

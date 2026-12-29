@@ -1,0 +1,10 @@
+diff --git a/.gitignore b/.gitignore
+index 566b00a..8e9401b 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -78,3 +78,4 @@ c_fields/
+ slurm-*.out
+ *.joblib
+ 
++*.md
+\ No newline at end of file
